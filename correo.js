@@ -34,7 +34,46 @@ function htmlATexto(html) {
 }
 
 // ── Montos ──
-const RE_MONTO = /(-|−|–)?\s*(?:MXN|MX\$|US\$|\$)\s?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\d])|(\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2})\s?(?:MXN|pesos)\b/gi;
+const RE_MONTO = /(-|−|–)?\s*(?:MXN|MX\$|US\$|USD|EUR|€|\$)\s?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\d])|(\d{1,3}(?:,\d{3})+\.\d{2}|\d+[.,]\d{2})\s?(?:MXN|pesos|USD|EUR|€)(?![\p{L}])/giu;
+
+// ── Moneda (USD / EUR / MXN) ──
+// Los recibos casi nunca la dicen claro: Anthropic cobra «$20.00» y son dólares. Se decide en este orden:
+// 1) la marca en la línea del total, 2) lo que diga el correo (si aparecen pesos, el cargo va en pesos: bancos y
+// conversiones), 3) servicios que cobran en dólares aunque el recibo solo diga «$». Los bancos mexicanos dan el cargo
+// real en pesos (M.N.), así que por defecto son MXN.
+const USD_EMISORES = /(anthropic|openai|chatgpt|vercel|github|notion\.so|figma|cursor\.(sh|com)|midjourney|digitalocean|heroku|render\.com|supabase|cloudflare|namecheap|porkbun|paddle\.com|gumroad|patreon|substack|elevenlabs|replit|linear\.app|twilio|1password|nordvpn|expressvpn|zoom\.us|dropbox|steampowered|epicgames|@amazon\.com>|aws\.amazon)/i;
+function marcaMoneda(s) {
+  if (/€|\bEUR\b|\beuros?\b/i.test(s)) return 'EUR';
+  if (/US\$|\bUSD\b|U\.S\. ?dollars?|\bd[oó]lares\b/i.test(s)) return 'USD';
+  if (/\bMXN\b|MX\$|M\.N\.|\bpesos\b|moneda nacional/i.test(s)) return 'MXN';
+  return null;
+}
+function monedaDe(lineas, asunto, remitente, fuente) {
+  const totales = lineas.filter(l => /\b(total|amount paid|amount charged|importe|cargo|pagaste|you paid|charged|monto|subtotal)\b/i.test(l) && montosDe(l).length);
+  for (const l of totales) { const m = marcaMoneda(l); if (m) return m; }
+  const todo = `${asunto}\n${lineas.slice(0, 500).join('\n')}`;
+  const hay = { EUR: /€|\bEUR\b/i.test(todo), USD: /US\$|\bUSD\b|U\.S\. ?dollars?/i.test(todo), MXN: /\bMXN\b|MX\$|M\.N\.|\bpesos\b|moneda nacional/i.test(todo) };
+  if (hay.MXN) return 'MXN';
+  if (hay.EUR && !hay.USD) return 'EUR';
+  if (hay.USD) return 'USD';
+  if (!ES_BANCO(fuente) && USD_EMISORES.test(remitente)) return 'USD';
+  return 'MXN';
+}
+// Tipo de cambio de ese día (Banco Central Europeo vía Frankfurter: fin de semana = último día hábil). Caché en memoria.
+const _tc = new Map();
+async function tipoCambio(moneda, fecha) {
+  if (!moneda || moneda === 'MXN') return 1;
+  const f = /^\d{4}-\d{2}-\d{2}$/.test(String(fecha || '')) ? fecha : new Date().toISOString().slice(0, 10), k = `${moneda}|${f}`;
+  if (_tc.has(k)) return _tc.get(k);
+  for (const url of [`https://api.frankfurter.dev/v1/${f}?base=${moneda}&symbols=MXN`, `https://api.frankfurter.dev/v1/latest?base=${moneda}&symbols=MXN`]) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      const v = Number((await r.json())?.rates?.MXN);
+      if (v > 0) { _tc.set(k, v); return v; }
+    } catch { /* se intenta el siguiente */ }
+  }
+  return null;
+}
 function parseMonto(txt) {
   let t = String(txt || '').replace(/\s/g, '');
   if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(t)) t = t.replace(/\./g, '').replace(',', '.');   // 1.299,50 (formato con puntos)
@@ -148,7 +187,8 @@ function clasificar(asunto, lineas, fuente, remitente) {
   // Apps de comida y viajes: su recibo llega como "Tu pedido de X fue entregado" o "Tu viaje …"
   if (ES_APP(fuente) && /(total pagado|total|cargo neto|pagaste|cobramos)/.test(ini) && /pedido|orden|viaje|recibo|entregado|gracias/.test(a + ' ' + ini) && !/oferta|promo|cupon|descuento de|% /.test(a)) return 'compra';
   if (RE_PROMO.test(a) && !/(confirmacion|recibo|factura|comprobante) de (tu )?(pedido|compra|pago)|gracias por tu (compra|pedido)|compraste/.test(a)) return 'ignorar';
-  if (/^(noreply|no-reply|store-news|marketing|promo(s|ciones)?|newsletter|news|ofertas)$/.test(loc) && !/compraste|tu compra|recibo|comprobante|pagaste/.test(a)) return 'ignorar';
+  // (los recibos en inglés de servicios —OpenAI, Vercel, GitHub…— también llegan desde «noreply»)
+  if (/^(noreply|no-reply|store-news|marketing|promo(s|ciones)?|newsletter|news|ofertas)$/.test(loc) && !/compraste|tu compra|recibo|comprobante|pagaste|receipt|invoice|payment (received|confirmation)|your (order|payment)/.test(a)) return 'ignorar';
   if (RE_SENAL.test(a)) return 'compra';
   if (fuente !== 'generico' && RE_SENAL.test(ini)) return 'compra';
   return 'ignorar';
@@ -556,7 +596,20 @@ async function leerCorreo(deps, phone, msg) {
   }
   items = items.map(x => ({ nombre: x.nombre, cantidad: x.cantidad || 1, precio: r2(x.precio), categoria: tipo === 'compra' ? catSugerida(x.nombre, comercio, fuente) : 'OTROS', ...(x.nota ? { nota: x.nota } : {}) }));
   const pedidos = amz ? amz.pedidos : (pedido ? [pedido] : []);
-  return { ...fila, tipo, comercio, pedido: amz && amz.pedidos.length ? amz.pedidos[0] : pedido, pedidos, items, total: r2(total), envio: r2(envio), descuento: r2(descuento), medio_hint, parser, estado: 'pendiente' };
+  // Compra en dólares o euros: todo pasa a pesos al tipo de cambio del día de la compra; se guarda el original
+  const moneda = monedaDe(lineas, asunto, remitente, fuente);
+  let tc = 1, total_original = null;
+  if (moneda !== 'MXN') {
+    tc = await tipoCambio(moneda, fechaMX(fila.fecha_correo));
+    total_original = r2(total);
+    if (tc) {
+      const c = v => r2(Number(v || 0) * tc);
+      items = items.map(x => ({ ...x, precio: c(x.precio), precio_orig: x.precio }));
+      total = c(total); envio = c(envio); descuento = c(descuento);
+    }
+  }
+  return { ...fila, tipo, comercio, pedido: amz && amz.pedidos.length ? amz.pedidos[0] : pedido, pedidos, items, total: r2(total), envio: r2(envio), descuento: r2(descuento), medio_hint, parser, estado: 'pendiente',
+    moneda, total_original, tipo_cambio: moneda === 'MXN' ? null : (tc ? Math.round(tc * 10000) / 10000 : null) };
 }
 
 module.exports = function montarCorreo(app, deps) {
@@ -652,7 +705,7 @@ module.exports = function montarCorreo(app, deps) {
   async function conciliar(phone) {
     try {
       const desde = new Date(Date.now() - 60 * 864e5).toISOString();
-      const { data: rows } = await sb.from('correo_compras').select('id, fuente, tipo, pedido, pedidos, estado, parser, asunto, fecha_correo, texto, total, comercio, items')
+      const { data: rows } = await sb.from('correo_compras').select('id, fuente, tipo, pedido, pedidos, estado, parser, asunto, fecha_correo, texto, total, comercio, items, remitente, moneda, total_original, movimiento_ids')
         .eq('user_phone', phone).gte('fecha_correo', desde).limit(2000);
       const todas = rows || [];
       const promovidos = [];
@@ -691,6 +744,45 @@ module.exports = function montarCorreo(app, deps) {
         if (par) traspasos.push(r.id);
       }
       if (traspasos.length) await sb.from('correo_compras').update({ estado: 'ignorado', parser: 'traspaso' }).in('id', traspasos).eq('estado', 'pendiente');
+
+      // 3) Compra en dólares/euros + aviso del banco con el cargo REAL en pesos (±3 días y el comercio en el aviso; el
+      //    banco siempre lo trae —«ANTHROPIC* CLAUDE», «OPENAI *CHATGPT»—; solo por monto empataba cargos ajenos):
+      //    se queda el del banco. Si la compra ya se había registrado al tipo de cambio del día, sus movimientos toman el
+      //    cargo real en pesos y el aviso del banco ya no se propone.
+      const ext = todas.filter(r => r.tipo === 'compra' && r.moneda && r.moneda !== 'MXN' && ['pendiente', 'registrado'].includes(r.estado));
+      const bancosMx = todas.filter(r => ES_BANCO(r.fuente) && r.tipo === 'compra' && ['pendiente', 'registrado'].includes(r.estado) && (r.moneda || 'MXN') === 'MXN');
+      const usadosB = new Set();
+      for (const fx of ext) {
+        const t = new Date(fx.fecha_correo).getTime(), v = Number(fx.total) || 0;
+        const fichas = [fx.comercio, (String(fx.remitente || '').match(/@([\w-]+)\./) || [])[1]]
+          .map(s => norm(s).split(/[^a-z0-9]+/).find(w => w.length >= 4)).filter(Boolean);
+        const b = bancosMx.find(o => !usadosB.has(o.id) && Math.abs(new Date(o.fecha_correo).getTime() - t) <= 3 * 864e5
+          && fichas.some(w => norm(`${o.comercio || ''} ${String(o.texto || '').slice(0, 1500)}`).includes(w))
+          && (!(v > 0) || Math.abs(Number(o.total) - v) <= v * 0.25));   // y un monto razonable (comisión y tipo de cambio del banco)
+        if (!b) continue;
+        usadosB.add(b.id);
+        if (fx.estado === 'pendiente') {
+          await sb.from('correo_compras').update({ estado: 'duplicado', parser: 'banco-mxn' }).eq('id', fx.id).eq('estado', 'pendiente');
+          fx.estado = 'duplicado';
+        } else if (b.estado === 'pendiente' && Number(b.total) > 0 && v > 0) {
+          const ids = (fx.movimiento_ids || []).filter(Boolean);
+          if (ids.length) {
+            const { data: movs } = await sb.from('movimientos').select('*').in('id', ids).is('deleted_at', null);
+            const factor = Number(b.total) / v;
+            let resto = r2(Number(b.total));
+            const lista = (movs || []).sort((a, c) => a.id - c.id);
+            for (let i = 0; i < lista.length; i++) {
+              const m = lista[i], nuevo = i === lista.length - 1 ? resto : r2(Number(m.monto) * factor);
+              resto = r2(resto - nuevo);
+              const nota = `${String(m.comentarios || '')} · cargo real del banco ${Number(b.total).toFixed(2)} MXN`.replace(/^ · /, '').slice(0, 400);
+              const { data: upd } = await sb.from('movimientos').update({ monto: nuevo, comentarios: nota }).eq('id', m.id).select().single();
+              if (upd && aplicarImpactoCuentas) await aplicarImpactoCuentas(phone, m, upd);
+            }
+          }
+          await sb.from('correo_compras').update({ estado: 'duplicado', parser: 'compra-extranjera' }).eq('id', b.id).eq('estado', 'pendiente');
+          b.estado = 'duplicado';
+        }
+      }
 
       const pend = todas.filter(r => r.estado === 'pendiente' && !traspasos.includes(r.id));
       const cancelar = new Set();
@@ -839,7 +931,7 @@ module.exports = function montarCorreo(app, deps) {
       const phone = req.query.phone;
       if (!phone) return res.status(400).json({ success: false, error: 'Falta phone' });
       const [{ data: rows }, { data: sync }, { data: u }] = await Promise.all([
-        sb.from('correo_compras').select('id, cuenta, remitente, asunto, fecha_correo, fuente, tipo, pedido, comercio, items, total, envio, descuento, medio_hint, parser')
+        sb.from('correo_compras').select('id, cuenta, remitente, asunto, fecha_correo, fuente, tipo, pedido, comercio, items, total, envio, descuento, medio_hint, parser, moneda, total_original, tipo_cambio')
           .eq('user_phone', phone).eq('estado', 'pendiente').order('fecha_correo', { ascending: false }).limit(60),
         sb.from('correo_sync').select('cuenta, ultimo_sync, recibidos, latido_at, revisar_at, version').eq('user_phone', phone).order('ultimo_sync', { ascending: false, nullsFirst: false }),
         sb.from('usuarios').select('external_refs').eq('telefono', phone).maybeSingle()]);
@@ -891,11 +983,14 @@ module.exports = function montarCorreo(app, deps) {
       const medio = await medioCanonDe(user_phone, medio_pago);
       const tipoMov = row.tipo === 'compra' ? 'GASTO' : 'INGRESO';
       const desc = (row.fuente === 'ticket' ? `🧾 ${row.comercio || 'Ticket'} · ticket` : `📨 ${row.comercio || 'Correo'}${row.pedido ? ' · pedido ' + row.pedido : ''}`).slice(0, 120);
+      // En dólares/euros: la nota recuerda el monto original y el tipo de cambio usado
+      const fx = row.moneda && row.moneda !== 'MXN' && row.tipo_cambio ? `${row.moneda === 'EUR' ? '€' : 'US$'}${Number(row.total_original).toFixed(2)} · TC ${Number(row.tipo_cambio).toFixed(2)}` : '';
       const creados = [];
       for (const x of sel) {
+        const com = String(x.comentarios || '').trim();
         const d = { tipo: x.tipo === 'INGRESO' || x.tipo === 'GASTO' ? x.tipo : tipoMov, categoria: canonCategoria(x.categoria || 'OTROS'),
           concepto: String(x.concepto).trim().slice(0, 140), descripcion: desc, monto: x.monto, medio_pago: x.medio_pago ? await medioCanonDe(user_phone, x.medio_pago) : medio,
-          fecha: /^\d{4}-\d{2}-\d{2}$/.test(String(x.fecha || '')) ? x.fecha : f, comentarios: String(x.comentarios || '').slice(0, 400) };
+          fecha: /^\d{4}-\d{2}-\d{2}$/.test(String(x.fecha || '')) ? x.fecha : f, comentarios: (fx && !com.includes('TC ') ? (com ? com + ' · ' : '') + fx : com).slice(0, 400) };
         const { data, error } = await conReintentos(() => sb.from('movimientos').insert({ ...d, user_phone }).select().single());
         if (error || !data?.id) {
           if (creados.length) await sb.from('correo_compras').update({ movimiento_ids: creados.map(c => c.id) }).eq('id', row.id);
@@ -961,7 +1056,7 @@ module.exports = function montarCorreo(app, deps) {
   app.get('/api/correo/uno/:id', async (req, res) => {
     try {
       const phone = req.query.phone;
-      const { data: r } = await sb.from('correo_compras').select('id, cuenta, remitente, asunto, fecha_correo, fuente, tipo, pedido, comercio, items, total, envio, descuento, medio_hint, parser, estado')
+      const { data: r } = await sb.from('correo_compras').select('id, cuenta, remitente, asunto, fecha_correo, fuente, tipo, pedido, comercio, items, total, envio, descuento, medio_hint, parser, estado, moneda, total_original, tipo_cambio')
         .eq('id', req.params.id).eq('user_phone', phone).maybeSingle();
       if (!r) return res.status(404).json({ success: false, error: 'No se encontró' });
       const { data: u } = await sb.from('usuarios').select('external_refs').eq('telefono', phone).maybeSingle();
@@ -978,4 +1073,6 @@ module.exports = function montarCorreo(app, deps) {
 
   return { ticketDesdeFoto, tokenOk };
 };
-module.exports._test = { leerTicket, normTicket, htmlATexto, leerCorreo,lectorExacto, elegirItems, clasificar, fuenteDe, medioHintDe, catSugerida, montosDe };
+module.exports._test = { leerTicket, normTicket, htmlATexto, leerCorreo,lectorExacto, elegirItems, clasificar, fuenteDe, medioHintDe, catSugerida, montosDe, monedaDe, tipoCambio };
+// Moneda y tipo de cambio: también los usa google.js (índice de correos y respuestas del chat)
+module.exports.moneda = { monedaDe, marcaMoneda, tipoCambio };

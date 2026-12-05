@@ -10,6 +10,7 @@
 //     en Google son de solo lectura en US.
 'use strict';
 
+const { moneda: MON } = require('./correo');   // detección USD/EUR/MXN y tipo de cambio del día (los mismos de Compras del correo)
 const DIA = 864e5;
 const r2 = n => Math.round(n * 100) / 100;
 const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
@@ -110,18 +111,26 @@ module.exports = function montarGoogle(app, deps) {
       const { phone, token, cuenta } = req.body || {};
       if (!phone || !tokenOk(phone, token)) return res.status(401).json({ success: false, error: 'Token inválido' });
       const cta = String(cuenta || '').trim().toLowerCase().slice(0, 120) || null;
+      const limpio = s => String(s || '').replace(/\u0000/g, '');   // Postgres no guarda el carácter nulo (rompía el lote entero)
       const filas = (Array.isArray(req.body.mensajes) ? req.body.mensajes : []).filter(m => m && m.id).slice(0, 60).map(m => {
         const fecha = m.date && !isNaN(new Date(m.date)) ? new Date(m.date).toISOString() : new Date().toISOString();
-        const asunto = String(m.subject || '').slice(0, 300), texto = String(m.text || '').replace(/[ \t ]+/g, ' ').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
+        const asunto = limpio(m.subject).slice(0, 300), texto = limpio(m.text).replace(/[ \t ]+/g, ' ').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
         const codigos = codigosDe(asunto, texto), tipo = tipoDe(asunto, texto, !!m.promo, codigos);
-        return { user_phone: phone, cuenta: cta, msg_id: String(m.id).slice(0, 120), remitente: String(m.from || '').slice(0, 200),
-          comercio: comercioDe(m.from), asunto, fecha, tipo, codigos,
+        const moneda = tipo === 'recibo' && MON ? MON.monedaDe(texto.split('\n').slice(0, 400), asunto, String(m.from || ''), 'generico') : 'MXN';
+        return { user_phone: phone, cuenta: cta, msg_id: String(m.id).slice(0, 120), remitente: limpio(m.from).slice(0, 200),
+          comercio: comercioDe(m.from), asunto, fecha, tipo, codigos, moneda,
           monto: tipo === 'recibo' ? montoDe(asunto, texto) : null,
           vigencia: tipo === 'recibo' ? null : vigenciaDe(asunto, texto, fecha), texto: texto.slice(0, 4000) };
       });
       if (filas.length) {
         const { error } = await sb.from('correo_indice').upsert(filas, { onConflict: 'user_phone,msg_id', ignoreDuplicates: true });
-        if (error) return res.status(500).json({ success: false, error: error.message });
+        if (error) {   // un correo raro no debe atorar el lote (el script reintentaría la misma ventana para siempre): uno por uno
+          console.warn('[google] indice lote:', error.message);
+          for (const f of filas) {
+            const { error: e1 } = await sb.from('correo_indice').upsert([f], { onConflict: 'user_phone,msg_id', ignoreDuplicates: true });
+            if (e1) console.warn('[google] indice correo omitido', f.msg_id, e1.message);
+          }
+        }
       }
       if (cta) await sb.from('correo_sync').update({ indice_at: new Date().toISOString() }).eq('user_phone', phone).eq('cuenta', cta);
       res.json({ success: true, recibidos: filas.length });
@@ -145,12 +154,17 @@ module.exports = function montarGoogle(app, deps) {
   async function cobrosDe(phone, comercio) {
     const desde = new Date(Date.now() - 400 * DIA).toISOString();
     const [{ data: rec }, { data: movs }, { data: u }] = await Promise.all([
-      sb.from('correo_indice').select('fecha, monto, asunto').eq('user_phone', phone).eq('comercio', comercio).eq('tipo', 'recibo').gte('fecha', desde).order('fecha', { ascending: false }).limit(60),
+      sb.from('correo_indice').select('fecha, monto, asunto, moneda').eq('user_phone', phone).eq('comercio', comercio).eq('tipo', 'recibo').gte('fecha', desde).order('fecha', { ascending: false }).limit(60),
       sb.from('movimientos').select('fecha, monto, concepto').eq('user_phone', phone).eq('tipo', 'GASTO').is('deleted_at', null).gte('fecha', desde.slice(0, 10)).limit(5000),
       sb.from('usuarios').select('external_refs').eq('telefono', phone).maybeSingle()]);
     const re = (MARCAS.find(([, n]) => n === comercio) || [new RegExp(comercio.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')])[0];
     const cargos = [];
-    (rec || []).forEach(r => { if (r.monto > 0) cargos.push({ fecha: String(r.fecha).slice(0, 10), monto: Number(r.monto), fuente: 'correo' }); });
+    for (const r of (rec || [])) {
+      if (!(r.monto > 0)) continue;
+      const fecha = String(r.fecha).slice(0, 10), mon = r.moneda || 'MXN';
+      const tc = mon === 'MXN' || !MON ? 1 : await MON.tipoCambio(mon, fecha);   // recibos en dólares/euros → pesos del día
+      cargos.push({ fecha, monto: Math.round(Number(r.monto) * (tc || 1) * 100) / 100, fuente: 'correo', ...(mon !== 'MXN' ? { orig: `${mon === 'EUR' ? '€' : 'US$'}${Number(r.monto).toFixed(2)}`, sinTc: !tc } : {}) });
+    }
     (movs || []).filter(m => re.test(String(m.concepto || '').replace(/^\[ppto\]\s*/i, ''))).forEach(m => {
       if (!cargos.some(c => Math.abs(new Date(c.fecha) - new Date(m.fecha)) <= 3 * DIA && Math.abs(c.monto - Number(m.monto)) <= 1)) cargos.push({ fecha: m.fecha, monto: Number(m.monto), fuente: 'mov' });
     });
@@ -182,7 +196,7 @@ module.exports = function montarGoogle(app, deps) {
       const prox = (() => { const b = new Date(hoyS + 'T12:00:00Z'); let d = new Date(Date.UTC(b.getUTCFullYear(), b.getUTCMonth(), diaCobro)); if (d < b) d = new Date(Date.UTC(b.getUTCFullYear(), b.getUTCMonth() + 1, diaCobro)); return d.toISOString().slice(0, 10); })();
       const fuentes = [cargos.some(c => c.fuente === 'correo') && 'tus recibos en Gmail', cargos.some(c => c.fuente === 'mov') && 'tus movimientos', fijo && 'tus gastos fijos'].filter(Boolean).join(', ');
       const lineas = [`📅 *${comercio}* se cobra alrededor del *día ${diaCobro}* de cada mes${fijo ? ` (gasto fijo de ${fmt(fijo.monto)})` : ''}.`];
-      if (ult) lineas.push(`Último cargo: ${_fechaCorta(ult.fecha)} · *${fmt(ult.monto)}*.`);
+      if (ult) lineas.push(`Último cargo: ${_fechaCorta(ult.fecha)} · ${ult.orig ? (ult.sinTc ? `*${ult.orig}*` : `*${ult.orig}* (≈ ${fmt(ult.monto)} al tipo de cambio de ese día)`) : `*${fmt(ult.monto)}*`}.`);
       lineas.push(`Próximo: ≈ ${_fechaCorta(prox)}.`);
       if (anio.length > 1) lineas.push(`En los últimos 12 meses: *${fmt(tot)}* en ${anio.length} cargos (≈ ${fmt(tot / Math.max(1, new Set(anio.map(c => c.fecha.slice(0, 7))).size))} al mes).`);
       lineas.push(`_Fuente: ${fuentes}._`);

@@ -11,7 +11,11 @@ const crypto    = require('crypto');
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 // Los correos que manda el script de Gmail traen el HTML completo: esa ruta acepta cuerpos grandes
-app.use((req, res, next) => express.json({ limit: (req.path === '/api/correo/ingest' || req.path === '/api/chat-web') ? '12mb' : '100kb' })(req, res, next));
+// Rutas que reciben lotes grandes: correos completos, el índice de correos (25 × 6,000 caracteres) y la lista del
+// Google Calendar. Con 100 kb el índice respondía 413 y el script de Gmail reintentaba la misma ventana para siempre
+// (la cuenta principal se quedó en el 6-ago del 27-nov al 4-dic).
+const _JSON_GRANDE = new Set(['/api/correo/ingest', '/api/chat-web', '/api/correo/indice', '/api/cal/sync', '/api/cal/hechos']);
+app.use((req, res, next) => express.json({ limit: _JSON_GRANDE.has(req.path) ? '12mb' : '100kb' })(req, res, next));
 // Versión de los datos: cualquier escritura (de cualquiera de los dos, del webhook o de un cron) la sube y así el Inicio
 // en caché deja de valer. El Inicio se sondea cada 2 s; sin esto cada sondeo recalculaba todo (1.5–3 s de servidor).
 let _dashVer = 0;
@@ -1125,12 +1129,33 @@ async function aplicarImpactoCuentas(phone, before, after) {
   ];
   for (const e of efectos) await ajustarSaldoCuentaKey(phone, e.key, e.delta);
   programarMama(phone, before, after);   // gastos con «Mamá» en Notas → ingreso «Mamá» de la quincena
+  await ajustarMetasPorAbono(phone, before, after).catch(e => console.error('[metas] abono:', e.message));
+}
+
+// ── ABONOS PROGRAMADOS DE METAS ───────────────────────────────────────────────
+// Un abono programado es un gasto de Presupuesto «Abono <meta>» con «meta #<id>» en sus notas (ver POST /api/metas/:id/abonos).
+// Al marcarlo como hecho se crea su movimiento con esas mismas notas: aquí lo efectuado se suma a lo ahorrado de la meta
+// (y se resta si se desmarca, se borra o cambia de monto), así «lo que falta» siempre cuadra con los movimientos.
+// Meta de AHORRO: las notas dicen «Ahorro», así que el abono es un traspaso a la cuenta de ahorro (no cuenta como gasto).
+// Meta de COMPRA: es un pago real y cuenta como gasto. (Decisión de Ángel, 2026-12-04.)
+const _metaDeMov = m => (m && !m.deleted_at && m.tipo === 'GASTO') ? Number((String(m.comentarios || '').match(/\bmeta #(\d+)\b/) || [])[1] || 0) : 0;
+async function ajustarMetasPorAbono(phone, before, after) {
+  const d = new Map(), a = _metaDeMov(before), b = _metaDeMov(after);
+  if (a) d.set(a, (d.get(a) || 0) - (Number(before.monto) || 0));
+  if (b) d.set(b, (d.get(b) || 0) + (Number(after.monto) || 0));
+  for (const [id, delta] of d) {
+    if (Math.abs(delta) < 0.005) continue;
+    const ac = await _metaAcceso(id, phone);
+    if (ac.err) continue;
+    const actual = Math.max(0, Math.round(((Number(ac.m.actual) || 0) + delta) * 100) / 100);
+    await sb.from('metas').update({ actual, updated_at: new Date().toISOString() }).eq('id', id);
+  }
 }
 
 // ── GASTOS PAGADOS POR MAMÁ ──────────────────────────────────────────────────
-// Un gasto con la palabra «Mamá» (o «Mama») en Notas lo pagó la mamá: entra también como ingreso por el mismo monto.
-// Todos se agrupan en UN ingreso «Mamá» por quincena (suma de esos gastos), que se recalcula solo cada vez que se crea,
-// edita o borra un gasto así. El ingreso va en efectivo y sin la marca «Recibido», así que no mueve saldos de cuentas
+// Un gasto con la palabra «Mamá» (o «Mama») en Notas lo pagó la mamá: entra también como ingreso por el mismo monto y en
+// la MISMA fecha (un ingreso por gasto; desde 2026-12-04, antes uno agrupado por quincena). Se recalcula la quincena cada vez
+// que se crea, edita o borra un gasto así. El ingreso va en efectivo y sin la marca «Recibido», así que no mueve saldos de cuentas
 // (el gasto ya restó de la cuenta con que se pagó y el ingreso lo compensa en el balance). Solo desde MAMA_DESDE: antes
 // de esa quincena los ingresos «Mamá» se capturaban a mano junto a cada gasto.
 const RE_MAMA = /(^|[^a-záéíóúüñ])mam[aá]([^a-záéíóúüñ]|$)/i;
@@ -1169,20 +1194,25 @@ async function recalcularMama(phone, q) {
     const i = gastos.findIndex(g => Math.abs(Number(g.monto) - Number(im.monto)) <= 0.5);
     if (i >= 0) gastos.splice(i, 1);
   }
-  const total = Math.round(gastos.reduce((a, m) => a + Number(m.monto || 0), 0) * 100) / 100;
+  // UN ingreso por CADA gasto de Mamá, con la fecha y el monto de ese gasto (pedido de Ángel, 2026-12-04: antes se
+  // agrupaban en uno por quincena con la fecha del último gasto). El ingreso lleva el id del gasto en comentarios
+  // («… · gasto #1234») para seguirlo si el gasto cambia de monto o fecha, o se borra.
   const autos = (rows || []).filter(m => m.tipo === 'INGRESO' && String(m.comentarios || '').startsWith(MARCA_MAMA)).sort((a, b) => a.id - b.id);
-  const ahora = new Date().toISOString();
-  if (!total) {
-    if (autos.length) await sb.from('movimientos').update({ deleted_at: ahora }).in('id', autos.map(a => a.id));
-  } else {
-    const fecha = gastos.map(g => String(g.fecha).slice(0, 10)).sort().pop();
-    const d = { tipo: 'INGRESO', concepto: 'Mamá', categoria: 'Ingresos', monto: total, medio_pago: 'efectivo', fecha,
-      descripcion: `Pagado por Mamá · ${gastos.length} ${gastos.length === 1 ? 'gasto' : 'gastos'}`, comentarios: `${MARCA_MAMA} (${gastos.length})` };
-    if (autos.length) {
-      await sb.from('movimientos').update(d).eq('id', autos[0].id);
-      if (autos.length > 1) await sb.from('movimientos').update({ deleted_at: ahora }).in('id', autos.slice(1).map(a => a.id));
+  const porGasto = new Map();
+  autos.forEach(a => { const k = (String(a.comentarios).match(/gasto #(\d+)/) || [])[1]; if (k && !porGasto.has(+k)) porGasto.set(+k, a); });
+  const usados = new Set(), ahora = new Date().toISOString();
+  for (const g of gastos) {
+    const d = { tipo: 'INGRESO', concepto: 'Mamá', categoria: 'Ingresos', monto: Math.round(Number(g.monto || 0) * 100) / 100, medio_pago: 'efectivo',
+      fecha: String(g.fecha).slice(0, 10), descripcion: `Pagado por Mamá · ${String(g.concepto || 'gasto').replace(/^\[ppto\]\s*/i, '')}`.slice(0, 200),
+      comentarios: `${MARCA_MAMA} · gasto #${g.id}` };
+    const a = porGasto.get(g.id);
+    if (a) {
+      usados.add(a.id);
+      if (Number(a.monto) !== d.monto || String(a.fecha).slice(0, 10) !== d.fecha || a.descripcion !== d.descripcion) await sb.from('movimientos').update(d).eq('id', a.id);
     } else await sb.from('movimientos').insert({ ...d, user_phone: phone });
   }
+  const sobran = autos.filter(a => !usados.has(a.id)).map(a => a.id);   // agrupados viejos y los de gastos que ya no son de Mamá
+  if (sobran.length) await sb.from('movimientos').update({ deleted_at: ahora }).in('id', sobran);
   _dashVer++;   // el Inicio en caché ya no vale
 }
 app.post('/api/mama/recalcular', async (req, res) => {   // recalcula las quincenas desde MAMA_DESDE (uso de mantenimiento)
@@ -3630,12 +3660,63 @@ app.put('/api/metas/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+// Programar abonos de una meta: un gasto «Abono <meta>» en Presupuesto por cada quincena (o semana) indicada, con
+// «meta #<id>» en las notas. Reemplaza los abonos de esa meta desde `desde`, salvo los de `conservar` (ya pagados).
+// body: { user_phone, desde: qKey, abonos: [{ qKey, monto }], conservar: [qKey] }  ·  abonos: [] = quitar los programados
+app.post('/api/metas/:id/abonos', async (req, res) => {
+  try {
+    if (_esGhost(req)) return res.status(403).json({ success: false, error: 'Modo fantasma: solo lectura' });
+    const { user_phone, desde } = req.body || {};
+    const ac = await _metaAcceso(req.params.id, user_phone);
+    if (ac.err) return res.status(ac.err).json({ success: false, error: ac.err === 404 ? 'La meta ya no existe' : 'No tienes acceso a esta meta' });
+    const m = ac.m, pref = `mt-${m.id}-`, qOk = k => /^\d{4}-(\d{2}-[AB]|W\d{2})$/.test(String(k || ''));
+    if (!qOk(desde)) return res.status(400).json({ success: false, error: 'Falta la quincena de inicio' });
+    const conservar = new Set((Array.isArray(req.body.conservar) ? req.body.conservar : []).filter(qOk));
+    const abonos = (Array.isArray(req.body.abonos) ? req.body.abonos : []).filter(a => qOk(a.qKey) && Number(a.monto) > 0 && !conservar.has(a.qKey)).slice(0, 60);
+    const { data: u } = await sb.from('usuarios').select('external_refs, role').eq('telefono', user_phone).maybeSingle();
+    if (!u) return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
+    const refs = { ...(u.external_refs || {}), budget_q: { ...((u.external_refs || {}).budget_q || {}) } };
+    // 1) Quitar los abonos de esta meta desde esa quincena (los pagados se quedan)
+    for (const k of Object.keys(refs.budget_q)) {
+      if (k < desde || k.length !== desde.length || conservar.has(k)) continue;
+      const q = refs.budget_q[k];
+      if (!q || !Array.isArray(q.gastos) || !q.gastos.some(g => String(g._id || '').startsWith(pref))) continue;
+      refs.budget_q[k] = { ...q, gastos: q.gastos.filter(g => !String(g._id || '').startsWith(pref)) };
+    }
+    // 2) Poner los nuevos. Una quincena sin Presupuesto propio nace con sus ingresos: semana (USER_B) → los de la plantilla;
+    //    quincena → vacíos, y sembrarIngresosPred los llena al entrar a las próximas 12 (igual que la Wishlist).
+    const compra = m.tipo === 'compra';
+    for (const a of abonos) {
+      const q = refs.budget_q[a.qKey] || { gastos: [], ingresos: /W/.test(a.qKey) ? (refs.ingresos_esperados || []).map(x => ({ ...x })) : [] };
+      const gastos = (Array.isArray(q.gastos) ? q.gastos : []).filter(g => g._id !== pref + a.qKey);
+      gastos.push({ _id: pref + a.qKey, descripcion: `Abono ${m.nombre}`.slice(0, 80), monto: Math.round(Number(a.monto) * 100) / 100,
+        categoria: 'Personales', forma_pago: '', comentarios: `${compra ? 'Abono' : 'Ahorro'} · meta #${m.id}`, meta_id: m.id });
+      refs.budget_q[a.qKey] = { ...q, gastos };
+    }
+    const { error } = await sb.from('usuarios').update({ external_refs: refs }).eq('telefono', user_phone);
+    if (error) return res.status(400).json({ success: false, error: error.message });
+    _dashVer++;
+    res.json({ success: true, programados: abonos.length });
+  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
 app.delete('/api/metas/:id', async (req, res) => {
   try {
     const { user_phone } = req.body;
     const { data, error } = await sb.from('metas').delete().eq('id', req.params.id).eq('user_phone', user_phone).select('id');
     if (error) return res.status(400).json({ success: false, error: error.message });
     if (!(data || []).length) return res.status(403).json({ success: false, error: 'Solo quien creó la meta puede eliminarla' });
+    // Sus abonos programados que faltan (de la quincena en curso en adelante) salen del Presupuesto
+    try {
+      const { data: u } = await sb.from('usuarios').select('external_refs').eq('telefono', user_phone).maybeSingle();
+      const bq = { ...((u?.external_refs || {}).budget_q || {}) }, pref = `mt-${req.params.id}-`, hoyK = await claveUnidad(user_phone, hoy());
+      let cambio = false;
+      for (const k of Object.keys(bq)) {
+        if (k < hoyK || k.length !== hoyK.length || !(bq[k]?.gastos || []).some(g => String(g._id || '').startsWith(pref))) continue;
+        bq[k] = { ...bq[k], gastos: bq[k].gastos.filter(g => !String(g._id || '').startsWith(pref)) }; cambio = true;
+      }
+      if (cambio) await sb.from('usuarios').update({ external_refs: { ...u.external_refs, budget_q: bq } }).eq('telefono', user_phone);
+    } catch (e) { console.error('[metas] limpiar abonos:', e.message); }
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });

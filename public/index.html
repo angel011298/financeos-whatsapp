@@ -1963,9 +1963,18 @@ body.sheet-locked{overflow:hidden}
 .at-setup .at-nota{font-size:11.5px;color:var(--text-3);line-height:1.45;margin-top:4px}
 .at-setup .at-prev{display:flex;flex-direction:column;gap:6px}
 .at-setup .at-btns{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 2px}
+/* Metas: abonos programados */
+.pr-goal-btns{display:inline-flex;gap:6px;flex-wrap:wrap}
+.mt-ab{cursor:pointer}
+.ab-n{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;margin:4px 0 10px}
+.ab-n b{min-width:28px;text-align:center;font-size:18px;font-variant-numeric:tabular-nums}
+.ab-plan{display:flex;flex-direction:column;gap:4px;max-height:210px;overflow-y:auto;margin:6px 0 10px;padding:8px 10px;border-radius:var(--radius-md);background:var(--bg-surface-2)}
+.ab-plan>div{display:flex;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--text-2)}
+.ab-plan b{color:var(--text-1);font-variant-numeric:tabular-nums;white-space:nowrap}
 /* Compras del correo: aviso para actualizar el script a v3 (Calendar + índice de correos) */
 .cm-v3{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;padding:10px 12px;border-radius:var(--radius-md);background:color-mix(in srgb,var(--accent-primary) 8%,var(--bg-surface-2));font-size:12.5px;color:var(--text-2);line-height:1.4}
 .cm-v3 span{flex:1 1 220px;min-width:0}
+.cm-v3 b{white-space:nowrap}
 /* Calendario: estado de Google Calendar y eventos que vienen de Google */
 .cal-g{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-2);margin:-4px 0 10px;text-align:center}
 .cal-g button{font-size:12px}
@@ -5312,6 +5321,9 @@ function _cmCardHTML(c) {
   const st = _cmSt(), d = _cmDraft(c), esC = c.tipo === 'compra', id = c.id;
   const E = _ndEsc, F = _cmFinal(c);
   const chips = [
+    c.moneda && c.moneda !== 'MXN' ? (c.tipo_cambio
+      ? `<span class="wl-chip" title="Convertido a pesos al tipo de cambio de ese día. Si llega el aviso de tu banco con el cargo real, se queda ese.">💱 ${c.moneda === 'EUR' ? '€' : 'US$'}${Number(c.total_original).toFixed(2)} · TC ${Number(c.tipo_cambio).toFixed(2)}</span>`
+      : `<span class="wl-chip warn">💱 Cobro en ${c.moneda}: no pude obtener el tipo de cambio, escribe el monto en pesos</span>`) : '',
     c.pedido ? `<span class="wl-chip">Pedido ${E(c.pedido)}</span>` : '',
     c.tipo === 'reembolso' ? '<span class="wl-chip ok">↩️ Reembolso · entra como ingreso</span>' : '',
     c.tipo === 'ingreso' ? (c.parser === 'nomina' ? '<span class="wl-chip ok">💼 Nómina · confirma el Sueldo de tu Presupuesto</span>' : '<span class="wl-chip ok">💰 Dinero recibido · entra como ingreso</span>') : '',
@@ -9264,8 +9276,10 @@ function rObjs() {
         <div><span>${aport ? 'Necesitas / quincena' : 'Sin fecha límite'}</span><b class="${urg === 'dng' ? 'red' : urg === 'warn' ? 'warn' : ''}">${aport ? fmt(aport) : '—'}</b></div>
       </div>
       ${vencida ? `<div class="pr-hint warn">⌛ La fecha ya pasó</div>` : proy ? `<div class="pr-hint">🗓️ Con tu ahorro sugerido (${fmt(ahorroQ)}/quinc) → ${fmtDate(proy)}</div>` : ''}`}
+      ${_mtAbonosLinea(m)}
       <div class="pr-goal-foot">
-        ${done ? '<span></span>' : `<button class="btn btn-accent btn-sm" onclick="abonarMeta(${m.id},${actual})"><i class="ti ti-circle-plus"></i> Abonar</button>`}
+        ${done ? '<span></span>' : `<span class="pr-goal-btns"><button class="btn btn-accent btn-sm" onclick="abonarMeta(${m.id},${actual})"><i class="ti ti-circle-plus"></i> Abonar</button>
+          <button class="btn btn-ghost btn-sm" onclick="programarAbonos(${m.id})" title="Programar abonos en Presupuesto"><i class="ti ti-calendar-plus"></i> Programar</button></span>`}
         <span class="pr-goal-acts">
           ${!par && _hayPareja() ? _shBtn(m.compartida, `compartirItem('meta',${m.id},${!m.compartida})`, _shTit(true, 'esta meta'), _shTit(false, 'esta meta')) : ''}
           <button class="edit-pill-btn" title="Editar" onclick="eMeta(S._metaData[${m.id}])"><i class="ti ti-pencil" style="font-size:12px"></i></button>
@@ -9424,6 +9438,89 @@ async function abonoGuardar() {
     await load();
     toast(`¡Abono de ${fmt(abono)} registrado! Total: ${fmt(nuevo)} 🎉`);
   } catch (e) { toast('Error: ' + e.message, 'error'); }
+}
+
+// ── ABONOS PROGRAMADOS: cada abono es un gasto «Abono <meta>» de Presupuesto (_id mt-<meta>-<qKey>, notas «meta #id»).
+// Al palomearlo en Presupuesto se crea su movimiento y el servidor lo suma a lo ahorrado de la meta (ajustarMetasPorAbono);
+// meta de ahorro = traspaso a tu cuenta de ahorro, meta de compra = pago real (gasto). Desmarcarlo lo resta.
+function _mtQMapa() {   // quincenas/semanas cercanas: clave → info (para etiquetas y para saber si ya se pagó)
+  const m = {}; for (let o = -26; o <= 60; o++) { const qi = getQuincenaInfo(o); m[getQKey(qi)] = { ...qi, off: o }; } return m;
+}
+function _mtAbonos(metaId) {
+  const bq = ((S.data.user || {}).external_refs || {}).budget_q || {}, pref = `mt-${metaId}-`, mapa = _mtQMapa(), movs = S.data.movs || [];
+  const out = [];
+  Object.keys(bq).forEach(k => (bq[k]?.gastos || []).forEach(g => {
+    if (!String(g._id || '').startsWith(pref)) return;
+    const qi = mapa[k];
+    const pagado = !!qi && movs.some(mv => mv.tipo === 'GASTO' && !mv.deleted_at && mv.concepto === '[Ppto] ' + g.descripcion && fd(mv.fecha) >= qi.from && fd(mv.fecha) <= qi.to);
+    out.push({ qKey: k, monto: Number(g.monto) || 0, pagado, label: qi ? qi.label : k, off: qi ? qi.off : null });
+  }));
+  return out.sort((a, b) => a.qKey.localeCompare(b.qKey));
+}
+function _mtAbonosLinea(m) {
+  const ab = _mtAbonos(m.id); if (!ab.length) return '';
+  const pend = ab.filter(a => !a.pagado), pag = ab.filter(a => a.pagado), prox = pend.find(a => a.off == null || a.off >= 0);
+  return `<div class="pr-hint mt-ab" onclick="programarAbonos(${m.id})" role="button" tabindex="0">📅 ${pend.length} abono${pend.length !== 1 ? 's' : ''} programado${pend.length !== 1 ? 's' : ''} (${fmt(pend.reduce((s, a) => s + a.monto, 0))})${prox ? ` · próximo ${fmt(prox.monto)} en ${prox.label}` : ''}${pag.length ? ` · ✅ ${pag.length} pagado${pag.length !== 1 ? 's' : ''}` : ''}</div>`;
+}
+function programarAbonos(id) {
+  const m = S._metaData[id]; if (!m) return;
+  const falta = Math.max(0, (m.meta || 0) - (m.actual || 0)), qr = m.fecha_objetivo ? _ndQR(m.fecha_objetivo) : null;
+  const { ahorroQ } = _prCapacidad(), ya = _mtAbonos(id), pend = ya.filter(a => !a.pagado && (a.off == null || a.off >= 0));
+  const monto = pend[0]?.monto || (qr > 0 && falta > 0 ? Math.ceil(falta / qr) : ahorroQ > 0 ? Math.min(ahorroQ, falta) : Math.ceil(falta / 6)) || 0;
+  S._ab = { id, falta, monto: Math.round(monto), freq: 1, inicio: pend.length && pend[0].off != null ? pend[0].off : 0, n: 0 };
+  S._ab.n = S._ab.monto > 0 ? Math.min(36, Math.ceil(falta / S._ab.monto)) : 1;
+  abrirPop(`${_mtEmoji(m.nombre, m.tipo)} Abonos para ${m.nombre}`, '<div id="ab-prog" class="pr-pop"></div>', 'md');
+  _abPintar();
+}
+function _abPlan() {
+  const a = S._ab, conservar = new Set(_mtAbonos(a.id).filter(x => x.pagado).map(x => x.qKey)), out = [];
+  let resto = a.falta;
+  for (let i = 0, o = a.inicio; out.length < a.n && i < 120 && resto > 0.004; i++, o += a.freq) {
+    const k = getQKey(getQuincenaInfo(o)); if (conservar.has(k)) continue;
+    const v = Math.round(Math.min(a.monto, resto) * 100) / 100;
+    out.push({ qKey: k, monto: v, label: getQuincenaInfo(o).label }); resto -= v;
+  }
+  return { plan: out, conservar: [...conservar], resto: Math.max(0, Math.round(resto * 100) / 100) };
+}
+function _abPintar() {
+  const a = S._ab, box = $('ab-prog'); if (!a || !box) return;
+  const m = S._metaData[a.id], u = _uTxt(), { plan, resto } = _abPlan(), tot = plan.reduce((s, x) => s + x.monto, 0);
+  const inicios = [...new Set([0, 1, 2, 3, a.inicio])].sort((x, y) => x - y).map(o => [o, o === 0 ? `Esta ${u}` : o === 1 ? `La siguiente` : getQuincenaInfo(o).label]);
+  const ya = _mtAbonos(a.id).filter(x => !x.pagado && (x.off == null || x.off >= 0));
+  box.innerHTML = `
+    <div class="nd-wiz-q">Faltan ${fmt(a.falta)} de ${fmt(m.meta || 0)}</div>
+    <div class="nd-wiz-lbl">Monto de cada abono</div>
+    <div class="nd-wiz-monto"><span>$</span><input id="ab-m" type="number" min="1" step="50" inputmode="decimal" value="${a.monto || ''}" oninput="abSet('monto',parseFloat(this.value)||0,true)"></div>
+    <div class="nd-wiz-lbl">Cada cuándo</div>
+    <div class="q-desp-chips nd-wiz-center">${[[1, `Cada ${u}`], [u === 'semana' ? 4 : 2, 'Cada mes']].map(([f, l]) => `<button class="q-desp-chip${a.freq === f ? ' on' : ''}" onclick="abSet('freq',${f})">${l}</button>`).join('')}</div>
+    <div class="nd-wiz-lbl">Desde</div>
+    <div class="q-desp-chips nd-wiz-center">${inicios.map(([o, l]) => `<button class="q-desp-chip${a.inicio === o ? ' on' : ''}" onclick="abSet('inicio',${o})">${l}</button>`).join('')}</div>
+    <div class="nd-wiz-lbl">¿Cuántos abonos?</div>
+    <div class="ab-n"><button class="ico-btn" onclick="abSet('n',Math.max(1,S._ab.n-1))" aria-label="Menos"><i class="ti ti-minus"></i></button><b>${a.n}</b>
+      <button class="ico-btn" onclick="abSet('n',Math.min(36,S._ab.n+1))" aria-label="Más"><i class="ti ti-plus"></i></button>
+      <button class="q-desp-chip" onclick="abSet('n',${a.monto > 0 ? Math.min(36, Math.ceil(a.falta / a.monto)) : 1})">Hasta completarla</button></div>
+    <div class="ab-plan">${plan.map(x => `<div><span>${x.label}</span><b>${fmt(x.monto)}</b></div>`).join('') || '<div class="desp-empty">Escribe un monto.</div>'}</div>
+    <div class="pr-hint ${resto > 0 ? 'warn' : 'ok'}">${resto > 0 ? `Con estos abonos juntas ${fmt(tot)}: aún faltarían ${fmt(resto)}.` : `✅ Con ${plan.length} abono${plan.length !== 1 ? 's' : ''} completas la meta.`}
+      ${m.tipo === 'compra' ? 'Cada abono cuenta como un pago (gasto).' : 'Cada abono se aparta a tu cuenta de ahorro (no cuenta como gasto).'} Aparecen en Presupuesto; al palomearlos baja lo que falta.</div>
+    <div class="nd-wiz-nav">${ya.length ? `<button class="btn btn-ghost" onclick="abGuardar(true)"><i class="ti ti-trash"></i> Quitar programados</button>` : '<span></span>'}
+      <button class="btn btn-accent" onclick="abGuardar(false)"${a._busy || !plan.length ? ' disabled' : ''}><i class="ti ti-calendar-check"></i> ${ya.length ? 'Reprogramar' : 'Programar'} ${plan.length}</button></div>`;
+}
+function abSet(k, v, sinRepintarInput) {
+  const a = S._ab; if (!a) return; a[k] = v;
+  if (k === 'monto' && v > 0) a.n = Math.min(36, Math.ceil(a.falta / v));
+  if (sinRepintarInput) { const pos = $('ab-m')?.selectionStart; _abPintar(); const i = $('ab-m'); if (i) { i.focus(); try { i.setSelectionRange(pos, pos); } catch (e) {} } }
+  else _abPintar();
+}
+async function abGuardar(quitar) {
+  const a = S._ab; if (!a || a._busy) return;
+  const { plan, conservar } = _abPlan();
+  if (quitar && !confirm('¿Quitar los abonos programados que faltan? Los que ya palomeaste se quedan.')) return;
+  a._busy = true; _abPintar();
+  try {
+    await api('POST', `/api/metas/${a.id}/abonos`, { user_phone: S.phone, desde: getQKey(getQuincenaInfo(quitar ? 0 : Math.min(0, a.inicio))), conservar, abonos: quitar ? [] : plan.map(x => ({ qKey: x.qKey, monto: x.monto })) });
+    cerrarPop(); S._ab = null; await load();
+    toast(quitar ? 'Abonos programados quitados' : `📅 ${plan.length} abono${plan.length !== 1 ? 's' : ''} en Presupuesto ✓`);
+  } catch (e) { a._busy = false; _abPintar(); toast('Error: ' + e.message, 'error'); }
 }
 
 function metaIconClass(nombre, tipo) {
