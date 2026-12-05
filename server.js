@@ -1016,6 +1016,13 @@ async function cuentasDefPorTelefono(phone) {
   try { const { data } = await sb.from('usuarios').select('external_refs, role').eq('telefono', phone).maybeSingle(); return cuentasDefDe(data?.external_refs || {}, data?.role); }
   catch { return CUENTAS_BASE; }
 }
+// Historial de saldos por cuenta (para seguir el rendimiento de ahorro/inversión): un punto por día, los últimos 120.
+function _histCuenta(hist, key, saldo) {
+  const mapa = { ...(hist || {}) }, hoyS = hoy();
+  const lista = (Array.isArray(mapa[key]) ? mapa[key] : []).filter(p => p && p.f !== hoyS);
+  mapa[key] = [...lista, { f: hoyS, s: Math.round((Number(saldo) || 0) * 100) / 100 }].slice(-120);
+  return mapa;
+}
 const cuentasLabelDe = defs => Object.fromEntries(defs.map(d => [d.key, d.label]));
 const saldoPorTipo = (refs, defs, tipo) => defs.filter(d => d.tipo === tipo).reduce((a, d) => a + (Number((refs.cuentas || {})[d.key]) || 0), 0);
 const totalCuentas = (refs, defs) => defs.reduce((a, d) => a + (Number((refs.cuentas || {})[d.key]) || 0), 0);
@@ -3328,10 +3335,12 @@ app.patch('/api/movimientos/:id', async (req, res) => {
   try {
     const { user_phone, ...fields } = req.body;
     if (!user_phone) return res.status(400).json({ success: false, error: 'Falta user_phone' });
-    const allowed = ['revisado', 'categoria'];
+    const allowed = ['revisado', 'categoria', 'deducible', 'deducible_tipo'];
     const update = Object.fromEntries(Object.entries(fields).filter(([k]) => allowed.includes(k)));
     if (!Object.keys(update).length) return res.status(400).json({ success: false, error: 'Sin campos válidos' });
     if (update.categoria !== undefined) update.categoria = canonCategoria(update.categoria);
+    if (update.deducible !== undefined) update.deducible = update.deducible === true;
+    if (update.deducible_tipo !== undefined) update.deducible_tipo = update.deducible_tipo ? String(update.deducible_tipo).slice(0, 40) : null;
     const { data, error } = await sb.from('movimientos').update(update).eq('id', req.params.id).eq('user_phone', user_phone).select().single();
     if (error) return res.status(400).json({ success: false, error: error.message });
     res.json({ success: true, data });
@@ -6735,6 +6744,21 @@ app.post('/api/update-refs', async (req, res) => {
       if (!refs.cuentas) refs.cuentas = {};
       if (!defs.some(d => d.key === itemId)) return res.status(404).json({ success: false, error: 'Esa cuenta ya no existe' });
       refs.cuentas[itemId] = Number(req.body.value) || 0;   // itemId = clave de la cuenta
+      refs.cuentas_hist = _histCuenta(refs.cuentas_hist, itemId, refs.cuentas[itemId]);   // historial para seguir el rendimiento
+    } else if (field === 'cuentas' && action === 'rendimiento') {
+      // Interés ganado en una cuenta de ahorro/inversión (CETES, Nu, Revolut): se SUMA al saldo y se registra en el
+      // historial de rendimiento (refs.cuentas_rend[key]). No es un ingreso ni mueve el balance de gastos/ingresos.
+      const monto = Math.round((Number(req.body.value) || 0) * 100) / 100;
+      const d = defs.find(x => x.key === itemId);
+      if (!d) return res.status(404).json({ success: false, error: 'Esa cuenta ya no existe' });
+      if (!monto) return res.status(400).json({ success: false, error: 'Escribe el rendimiento' });
+      if (!refs.cuentas) refs.cuentas = {};
+      refs.cuentas[itemId] = Math.round(((Number(refs.cuentas[itemId]) || 0) + monto) * 100) / 100;
+      const f = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.fecha || '')) ? req.body.fecha : hoy();
+      const mapa = { ...(refs.cuentas_rend || {}) };
+      mapa[itemId] = [...(Array.isArray(mapa[itemId]) ? mapa[itemId] : []), { f, m: monto }].slice(-240);
+      refs.cuentas_rend = mapa;
+      refs.cuentas_hist = _histCuenta(refs.cuentas_hist, itemId, refs.cuentas[itemId]);
     } else if (field === 'cuentas' && action === 'retiro') {
       // Retiro de cajero: el dinero cambia de lugar (cuenta → efectivo), no es gasto. En una sola
       // escritura para que nunca quede restado de un lado sin haberse sumado al otro.

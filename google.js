@@ -100,6 +100,27 @@ function tipoDe(asunto, texto, promo, codigos) {
   return 'otro';
 }
 
+// ¿El correo parece una factura/comprobante DEDUCIBLE del SAT (médico, colegiatura, funerario…)? Para recordarle a la
+// persona que lo conserve. Pide señal de factura/CFDI (o un proveedor claramente deducible) + el tema. No marca gastos.
+const SAT_PATS = [
+  ['medico', /(honorarios? medic|consult(a|orio) medic|hospital|clinica|laboratorio clinic|analisis clinic|estudios? medic|radiolog|dentista|dental|odontolog|optica|oftalmolog|optometr|psicolog|nutriolog|fisioterap|ortoped|ginecolog|pediatr|cardiolog|dermatolog|farmacia|medicament)/],
+  ['lentes', /(lentes? (oftalmic|graduad|de aumento)|armazon|micas graduad)/],
+  ['colegiatura', /(colegiatura|inscripcion escolar|ciclo escolar|rvoe|instituto educ|colegio |escuela |kinder|preescolar|primaria|secundaria|bachillerato|preparatoria)/],
+  ['funerario', /(funeraria|servicios funebr|cremacion|gastos funerari)/],
+  ['donativo', /(donativo|donacion deducible|cruz roja|teleton|fundacion )/],
+  ['segurosgm', /(seguro de gastos medic|prima.*gastos medic|poliza.*gastos medic)/],
+];
+function deducibleDe(asunto, remitente, texto) {
+  const t = norm(`${asunto} ${remitente} ${String(texto || '').slice(0, 2000)}`);
+  const esFactura = /(factura|cfdi|comprobante fiscal|comprobante de pago|recibo de honorarios|rfc)/.test(t);
+  for (const [tipo, re] of SAT_PATS) {
+    if (!re.test(t)) continue;
+    if (tipo === 'medico' && !esFactura && !/(honorarios|consulta|hospital|clinica|laboratorio|dentista|dental|optica|psicolog|nutriolog)/.test(t)) continue;
+    return { deducible: true, deducible_tipo: tipo };
+  }
+  return { deducible: false, deducible_tipo: null };
+}
+
 module.exports = function montarGoogle(app, deps) {
   const { sb, tokenOk, hoy, fmt, esGhost } = deps;
   const ghost = req => !!(esGhost && esGhost(req));
@@ -117,8 +138,9 @@ module.exports = function montarGoogle(app, deps) {
         const asunto = limpio(m.subject).slice(0, 300), texto = limpio(m.text).replace(/[ \t ]+/g, ' ').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
         const codigos = codigosDe(asunto, texto), tipo = tipoDe(asunto, texto, !!m.promo, codigos);
         const moneda = tipo === 'recibo' && MON ? MON.monedaDe(texto.split('\n').slice(0, 400), asunto, String(m.from || ''), 'generico') : 'MXN';
+        const ded = deducibleDe(asunto, String(m.from || ''), texto);
         return { user_phone: phone, cuenta: cta, msg_id: String(m.id).slice(0, 120), remitente: limpio(m.from).slice(0, 200),
-          comercio: comercioDe(m.from), asunto, fecha, tipo, codigos, moneda,
+          comercio: comercioDe(m.from), asunto, fecha, tipo, codigos, moneda, deducible: ded.deducible, deducible_tipo: ded.deducible_tipo,
           monto: tipo === 'recibo' ? montoDe(asunto, texto) : null,
           vigencia: tipo === 'recibo' ? null : vigenciaDe(asunto, texto, fecha), texto: texto.slice(0, 4000) };
       });
@@ -376,6 +398,19 @@ module.exports = function montarGoogle(app, deps) {
         sb.from('correo_sync').select('cuenta, version, latido_at, cal_at, indice_at, cal_principal').eq('user_phone', phone),
         sb.from('correo_indice').select('id', { count: 'exact', head: true }).eq('user_phone', phone)]);
       res.json({ success: true, cuentas: data || [], indice: count || 0 });
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+  });
+
+  // Facturas y comprobantes deducibles detectados en el correo de un año (para la vista de Deducibles SAT)
+  app.get('/api/sat/facturas', async (req, res) => {
+    try {
+      const phone = req.query.phone;
+      if (!phone) return res.status(400).json({ success: false, error: 'Falta phone' });
+      const anio = /^\d{4}$/.test(String(req.query.anio || '')) ? req.query.anio : String(new Date().getFullYear());
+      const { data } = await sb.from('correo_indice').select('comercio, remitente, asunto, fecha, monto, moneda, deducible_tipo')
+        .eq('user_phone', phone).eq('deducible', true).gte('fecha', `${anio}-01-01`).lte('fecha', `${anio}-12-31T23:59:59`)
+        .order('fecha', { ascending: false }).limit(300);
+      res.json({ success: true, data: data || [] });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
   });
 

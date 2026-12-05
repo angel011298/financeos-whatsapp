@@ -2181,6 +2181,31 @@ body.sheet-locked{overflow:hidden}
 .cu-val{font-size:clamp(22px,6vw,28px);font-weight:900;letter-spacing:-.6px;font-variant-numeric:tabular-nums;line-height:1.1;color:var(--text-1)}
 .cu-val.neg{color:var(--color-expense)}
 .cu-ret{align-self:flex-start}
+/* Inversiones / rendimiento (CETES, Nu, Revolut) */
+.cu-inv .pr-cover-main span{display:flex;align-items:center;gap:5px}
+.cu-inv-nums{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.cu-inv-nums>div{display:flex;flex-direction:column;gap:2px}
+.cu-inv-nums span{font-size:11px;color:var(--text-3)}
+.cu-inv-nums b{font-size:15px;font-variant-numeric:tabular-nums}
+.cu-spark{display:block;width:100%;height:26px;margin:4px 0 2px;opacity:.85}
+.cu-rend{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-2);margin:2px 0}
+.cu-rend b{font-variant-numeric:tabular-nums}
+.cu-rend-tot{font-size:12.5px;color:var(--text-2);text-align:center;margin-top:10px}
+.cu-rend-tot b{font-variant-numeric:tabular-nums}
+/* Deducibles SAT */
+.sat-anio{width:auto;padding:7px 12px;font-size:13px;min-height:36px}
+.sat-cat{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--radius-lg);padding:12px;margin-bottom:10px}
+.sat-cat-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:700;color:var(--text-1);margin-bottom:6px}
+.sat-cat-hd b{font-variant-numeric:tabular-nums;white-space:nowrap}.sat-cat-hd small{color:var(--text-3);font-weight:600}
+.sat-item{display:flex;align-items:center;gap:10px;padding:9px 2px;border-top:1px solid var(--border-default)}
+.sat-cat .sat-item:first-of-type{border-top:none}
+.sat-sug{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--radius-lg);padding:10px 12px;margin-bottom:6px}
+.sat-item-mid{flex:1;min-width:0}
+.sat-item-t{font-size:13px;color:var(--text-1);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sat-item-s{font-size:11px;color:var(--text-3);margin-top:1px}
+.sat-item-v{font-variant-numeric:tabular-nums;font-weight:700;color:var(--text-1);white-space:nowrap}
+.sat-item-acts{display:flex;gap:4px;flex-shrink:0}
+.sat-nota{font-size:11px;color:var(--text-3);line-height:1.5;margin-top:14px;padding-top:10px;border-top:1px solid var(--border-default)}
 .cs-intro{text-align:center;font-size:13px;font-weight:600;color:var(--text-2);margin:0 0 4px}
 .cs-grid{margin-top:4px}
 .cs-card{box-shadow:none}
@@ -5937,6 +5962,22 @@ function _rendimientoMensual(saldo, tasaAnual) {
   if (!(saldo > 0) || !(tasaAnual > 0)) return 0;
   return saldo * (Math.pow(1 + tasaAnual / 100, 1 / 12) - 1);
 }
+// Rendimiento REAL registrado por cuenta (CETES, Nu, Revolut): external_refs.cuentas_rend[key] = [{f,m}].
+const _rendList = key => { const r = ((S.data.user || {}).external_refs || {}).cuentas_rend || {}; return Array.isArray(r[key]) ? r[key] : []; };
+function _rendResumen(key) {
+  const hoyS = toISO(new Date()), mes = hoyS.slice(0, 7), anio = hoyS.slice(0, 4);
+  let m = 0, a = 0, t = 0;
+  _rendList(key).forEach(x => { const v = Number(x.m) || 0; t += v; if (String(x.f).slice(0, 4) === anio) a += v; if (String(x.f).slice(0, 7) === mes) m += v; });
+  return { mes: m, anio: a, total: t };
+}
+// Mini gráfica de la evolución del saldo (external_refs.cuentas_hist[key] = [{f,s}])
+function _cuSpark(key, color) {
+  const h = ((S.data.user || {}).external_refs || {}).cuentas_hist || {}, pts = (Array.isArray(h[key]) ? h[key] : []).slice(-30);
+  if (pts.length < 2) return '';
+  const vs = pts.map(p => Number(p.s) || 0), min = Math.min(...vs), max = Math.max(...vs), W = 120, H = 26, span = (max - min) || 1;
+  const d = pts.map((p, i) => `${(i / (pts.length - 1) * W).toFixed(1)},${(H - 2 - ((vs[i] - min) / span) * (H - 4)).toFixed(1)}`).join(' ');
+  return `<svg class="cu-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><polyline points="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
 
 // Un solo vistazo: total arriba y una tarjeta por cuenta. Tocar la tarjeta abre UN pop-up (saldo · retirar · ajustes);
 // "＋" crea una cuenta nueva; en Ajustes se renombra, cambia de tipo o se elimina.
@@ -5952,6 +5993,7 @@ function rCuentasWidget() {
     <div class="pr-cover-main"><span>Total monitoreado</span><b>${fmt(total)}</b></div>
     <div class="pr-cover-foot" style="border:none;margin-top:6px;padding-top:0">Solo monitoreo: no cuenta como ingreso ni gasto</div>
   </div>
+  ${_inversionesHTML(defs, c, tasas)}
   ${defs.length ? `<div class="pr-grid">
     ${defs.map(d => {
       const saldo = Number(c[d.key]) || 0, tasa = Number(tasas[d.key]) || 0, rend = _rendimientoMensual(saldo, tasa);
@@ -5961,11 +6003,37 @@ function rCuentasWidget() {
           <div class="pr-card-name"><b>${_ndEsc(d.label)}</b><small>${tasa ? `${tasa}% anual · ≈ +${fmt(rend)}/mes` : 'Toca para cambiar el saldo'}</small></div></div>
         <div class="cu-val${saldo < 0 ? ' neg' : ''}">${fmt(saldo)}</div>
         ${saldo < 0 ? '<div class="pr-hint warn">⚠️ Saldo negativo: revísalo o corrígelo</div>' : ''}
+        ${d.tipo === 'ahorro' ? _cuRendCard(d) : ''}
         ${_ctaRetiro(d) ? `<button type="button" class="btn btn-ghost btn-sm cu-ret" title="Retiro de cajero: pasa a Efectivo (no cuenta como gasto)" onclick="event.stopPropagation();cuentaPop('${d.key}','retiro')"><i class="ti ti-arrow-down-right"></i> Retirar a efectivo</button>` : ''}
       </div>`;
     }).join('')}
   </div>` : `<div class="pr-empty"><div>🏦</div><b>Aún no tienes cuentas</b><p>Agrega tu efectivo, tu banco, tus vales o tu ahorro para ver cuánto tienes en total.</p><button class="btn btn-accent" onclick="cuentaNueva()"><i class="ti ti-plus"></i> Crear mi primera cuenta</button></div>`}
 </div>`;
+}
+// Resumen de inversiones (CETES, Nu, Revolut…): se muestra arriba de Mis cuentas cuando hay cuentas de ahorro.
+function _inversionesHTML(defs, c, tasas) {
+  const inv = defs.filter(d => d.tipo === 'ahorro');
+  if (!inv.length) return '';
+  const total = inv.reduce((a, d) => a + (Number(c[d.key]) || 0), 0);
+  const anio = inv.reduce((a, d) => a + _rendResumen(d.key).anio, 0);
+  const estMes = inv.reduce((a, d) => a + _rendimientoMensual(Number(c[d.key]) || 0, Number(tasas[d.key]) || 0), 0);
+  return `<div class="pr-cover pr-cover-sm cu-inv">
+    <div class="pr-cover-main"><span>📈 Inversiones${inv.length > 1 ? ` · ${inv.length} cuentas` : ''}</span><b>${fmt(total)}</b></div>
+    <div class="cu-inv-nums">
+      <div><span>Rendimiento ${new Date().getFullYear()}</span><b class="green">${anio > 0 ? '+' + fmt(anio) : '—'}</b></div>
+      <div><span>Estimado / mes</span><b>${estMes > 0 ? '≈ +' + fmt(estMes) : '—'}</b></div>
+    </div>
+    <div class="pr-cover-foot" style="margin-top:6px">Registra el interés que te den (CETES, Nu, Revolut) con «Registrar rendimiento» para seguirlo real.</div>
+  </div>`;
+}
+// Bloque de rendimiento dentro de la tarjeta de una cuenta de ahorro
+function _cuRendCard(d) {
+  const r = _rendResumen(d.key), spark = _cuSpark(d.key, d.color || '#8b5cf6');
+  const linea = r.total > 0
+    ? `<div class="cu-rend"><span>📈 Rendimiento</span><b class="green">año +${fmt(r.anio)}${r.mes > 0 ? ` · mes +${fmt(r.mes)}` : ''}</b></div>`
+    : '';
+  return `${spark}${linea}
+    <button type="button" class="btn btn-ghost btn-sm cu-ret" title="Registrar el interés que ganó esta cuenta" onclick="event.stopPropagation();cuentaPop('${d.key}','rendimiento')"><i class="ti ti-trending-up"></i> Registrar rendimiento</button>`;
 }
 function cuRepaint() { const r = $('cu-root'); if (r) r.outerHTML = rCuentasWidget(); }
 function oRetiro(key) { cuentaPop(key, 'retiro'); }
@@ -5976,17 +6044,27 @@ async function _cuRefs(body) {
 }
 function cuentaPop(key, modo) {
   const d = cuentasDef().find(x => x.key === key); if (!d) return;
-  S._cuPop = { key, modo: (modo === 'retiro' && _ctaRetiro(d)) ? 'retiro' : modo === 'ajustes' ? 'ajustes' : 'saldo', tipo: d.tipo };
+  const m = (modo === 'retiro' && _ctaRetiro(d)) ? 'retiro' : modo === 'ajustes' ? 'ajustes' : (modo === 'rendimiento' && d.tipo === 'ahorro') ? 'rendimiento' : 'saldo';
+  S._cuPop = { key, modo: m, tipo: d.tipo };
   _cuPopPaint();
 }
 function cuModo(m) { if (S._cuPop) { S._cuPop.modo = m; _cuPopPaint(); } }
 function _cuPopPaint() {
   const p = S._cuPop; if (!p) return;
   const refs = (S.data.user || {}).external_refs || {}, d = cuentasDef().find(x => x.key === p.key); if (!d) return cerrarPop();
-  const cur = Number((refs.cuentas || {})[p.key]) || 0, ret = p.modo === 'retiro', aj = p.modo === 'ajustes', ctaRet = _ctaRetiro(d);
-  const seg = `<div class="din-scope"><button class="${!ret && !aj ? 'on' : ''}" onclick="cuModo('saldo')">Saldo</button>${ctaRet ? `<button class="${ret ? 'on' : ''}" onclick="cuModo('retiro')">Retirar</button>` : ''}<button class="${aj ? 'on' : ''}" onclick="cuModo('ajustes')">⚙️ Ajustes</button></div>`;
+  const cur = Number((refs.cuentas || {})[p.key]) || 0, ret = p.modo === 'retiro', aj = p.modo === 'ajustes', rnd = p.modo === 'rendimiento', ctaRet = _ctaRetiro(d), esAho = d.tipo === 'ahorro';
+  const seg = `<div class="din-scope"><button class="${!ret && !aj && !rnd ? 'on' : ''}" onclick="cuModo('saldo')">Saldo</button>${ctaRet ? `<button class="${ret ? 'on' : ''}" onclick="cuModo('retiro')">Retirar</button>` : ''}${esAho ? `<button class="${rnd ? 'on' : ''}" onclick="cuModo('rendimiento')">📈 Rend.</button>` : ''}<button class="${aj ? 'on' : ''}" onclick="cuModo('ajustes')">⚙️ Ajustes</button></div>`;
   let cuerpo;
-  if (aj) {
+  if (rnd) {
+    const r = _rendResumen(d.key), l = _rendList(d.key).slice(-6).reverse();
+    cuerpo = `<div class="nd-wiz-q" style="margin-top:14px">¿Cuánto rendimiento ganó?</div>
+      <div class="nd-wiz-monto"><span>$</span><input id="cu-rend" type="number" min="0" step="any" inputmode="decimal" placeholder="0" onkeydown="if(event.key==='Enter')cuRendGuardar()"></div>
+      <div class="mt-ya"><label for="cu-rend-f">Fecha</label><input id="cu-rend-f" type="date" value="${toISO(new Date())}" max="${toISO(new Date())}"></div>
+      <div class="pr-hint" style="margin-top:10px">El interés que te dio ${_ndEsc(d.label)} (CETES, Nu, Revolut…). Se suma a tu saldo y se guarda para seguir el rendimiento. No cuenta como ingreso ni gasto.</div>
+      ${r.total > 0 ? `<div class="cu-rend-tot">Llevas <b class="green">+${fmt(r.total)}</b> en total · <b>+${fmt(r.anio)}</b> este año` + (r.mes > 0 ? ` · <b>+${fmt(r.mes)}</b> este mes` : '') + `</div>` : ''}
+      ${l.length ? `<div class="ab-plan" style="margin-top:8px">${l.map(x => `<div><span>${_cuFechaCorta(x.f)}</span><b class="green">+${fmt(Number(x.m) || 0)}</b></div>`).join('')}</div>` : ''}
+      <div class="nd-wiz-nav"><span></span><button class="btn btn-accent" onclick="cuRendGuardar()"><i class="ti ti-trending-up"></i> Registrar</button></div>`;
+  } else if (aj) {
     const esEf = d.key === 'efectivo', tasa = Number((refs.cuentas_tasa || {})[d.key]) || 0;
     cuerpo = `<input id="cu-nom" class="inp" value="${_ndEsc(d.label)}" maxlength="40" placeholder="Nombre de la cuenta" onkeydown="if(event.key==='Enter')cuAjustesGuardar()">
       ${esEf ? '' : `<div class="nd-wiz-lbl">Tipo</div><div class="q-desp-chips nd-wiz-center" id="cu-tipos">${CUENTA_TIPOS.filter(t => t[0] !== 'efectivo').map(([k, e, l]) => `<button class="q-desp-chip${p.tipo === k ? ' on' : ''}" onclick="cuTipo('${k}')">${e} ${l}</button>`).join('')}</div>`}
@@ -6001,7 +6079,18 @@ function _cuPopPaint() {
     <div class="nd-wiz-nav"><span></span><button class="btn btn-accent" onclick="cuGuardar()"><i class="ti ti-check"></i> ${ret ? 'Retirar' : 'Guardar'}</button></div>`;
   }
   abrirPop(`${_ctaEmo(d)} ${d.label}`, `<div class="pr-pop">${seg}${cuerpo}</div>`);
-  setTimeout(() => { const i = $(aj ? 'cu-nom' : 'cu-val'); if (i) { i.focus(); i.select(); } }, 60);
+  setTimeout(() => { const i = $(aj ? 'cu-nom' : rnd ? 'cu-rend' : 'cu-val'); if (i) { i.focus(); i.select(); } }, 60);
+}
+const _cuFechaCorta = iso => { const d = new Date(String(iso).slice(0, 10) + 'T12:00:00'); return d.getDate() + ' ' + _MES_L[d.getMonth()].slice(0, 3); };
+async function cuRendGuardar() {
+  const p = S._cuPop; if (!p) return;
+  const val = parseFloat($('cu-rend')?.value), f = $('cu-rend-f')?.value;
+  if (isNaN(val) || val <= 0) { toast('Escribe el rendimiento', 'warn'); $('cu-rend')?.focus(); return; }
+  try {
+    cerrarPop(); S._cuPop = null;
+    await _cuRefs({ field: 'cuentas', action: 'rendimiento', itemId: p.key, value: val, fecha: f });
+    toast(`📈 Rendimiento de ${fmt(val)} registrado ✓`);
+  } catch (e) { toast('Error: ' + e.message, 'error'); }
 }
 function cuTipo(t) {
   if (!S._cuPop) return; S._cuPop.tipo = t;
@@ -6069,6 +6158,178 @@ async function cuNuevaGuardar() {
     await _cuRefs({ field: 'cuentas_def', action: 'add', item });
     toast(`${(CUENTA_TIPOS.find(t => t[0] === tipo) || [0, '💰'])[1]} Cuenta “${label}” creada`);
   } catch (e) { toast('Error: ' + e.message, 'error'); }
+}
+
+// ── DEDUCIBLES SAT ────────────────────────────────────────────────────────────
+// Marca gastos como deducibles para la declaración anual (médicos, colegiaturas, funerarios…), con los topes 2026,
+// y recuerda las facturas detectadas en tu correo. El SAT exige CFDI y que médicos/colegiaturas NO se paguen en efectivo.
+const SAT_UMA_ANUAL = 42794.64;              // UMA 2026: $117.31 diaria · $42,794.64 anual
+const SAT_TOPE_GLOBAL = 5 * SAT_UMA_ANUAL;   // deducciones personales: 5 UMA anuales = $213,973.20 (o 15% de ingresos, lo menor)
+const SAT_CATS = {
+  medico:          { lbl: 'Honorarios médicos y dentales',      emo: '🩺', cap: null,          efe: true,  g: 'med' },
+  hospitalario:    { lbl: 'Hospital y análisis clínicos',       emo: '🏥', cap: null,          efe: true,  g: 'med' },
+  lentes:          { lbl: 'Lentes ópticos graduados',           emo: '👓', cap: 2500,          efe: true,  g: 'med' },
+  segurosgm:       { lbl: 'Seguro de gastos médicos',           emo: '🛡️', cap: null,          efe: false, g: 'med' },
+  funerario:       { lbl: 'Gastos funerarios',                  emo: '⚰️', cap: SAT_UMA_ANUAL, efe: true,  g: 'otros' },
+  col_preescolar:  { lbl: 'Colegiatura · Preescolar',           emo: '🎒', cap: 14200,         efe: true,  g: 'col' },
+  col_primaria:    { lbl: 'Colegiatura · Primaria',             emo: '🎒', cap: 12900,         efe: true,  g: 'col' },
+  col_secundaria:  { lbl: 'Colegiatura · Secundaria',           emo: '🎒', cap: 19900,         efe: true,  g: 'col' },
+  col_proftecnico: { lbl: 'Colegiatura · Profesional técnico',  emo: '🎒', cap: 17100,         efe: true,  g: 'col' },
+  col_bachillerato:{ lbl: 'Colegiatura · Bachillerato',         emo: '🎓', cap: 24500,         efe: true,  g: 'col' },
+  transporte_escolar:{ lbl: 'Transporte escolar obligatorio',   emo: '🚌', cap: null,          efe: true,  g: 'otros' },
+  donativo:        { lbl: 'Donativos',                          emo: '❤️', cap: null,          efe: false, g: 'otros' },
+  retiro:          { lbl: 'Aportaciones al retiro (Afore/PPR)', emo: '🏖️', cap: null,          efe: false, g: 'otros' },
+  hipotecario:     { lbl: 'Intereses de crédito hipotecario',   emo: '🏠', cap: null,          efe: false, g: 'otros' },
+};
+const _satCat = t => SAT_CATS[t] || { lbl: 'Deducible', emo: '📑', cap: null, efe: false, g: 'otros' };
+const SAT_ORDEN = Object.keys(SAT_CATS);
+const _satNorm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+// Categoría SAT probable de un gasto por su texto. null si no parece deducible.
+function _satDetecta(m) {
+  const t = _satNorm(`${m.concepto || ''} ${m.descripcion || ''} ${m.comentarios || ''}`);
+  if (/\b(lentes|optica|armazon|micas graduad)/.test(t)) return 'lentes';
+  if (/\b(funeraria|funebre|cremacion)/.test(t)) return 'funerario';
+  if (/\b(hospital|clinica|laboratorio|analisis clinic|radiolog|rayos x|urgencias|estudios? medic)/.test(t)) return 'hospitalario';
+  if (/\b(doctor|doctora|medic|consultorio|dentista|dental|odontolog|psicolog|nutriolog|fisioterap|ortoped|ginecolog|pediatr|cardiolog|dermatolog|oftalmolog|optometr|farmacia|medicament)/.test(t)) return 'medico';
+  if (/\b(seguro de gastos medic|gastos medicos mayores|\bgmm\b)/.test(t)) return 'segurosgm';
+  if (/\b(preescolar|kinder|jardin de ninos)/.test(t)) return 'col_preescolar';
+  if (/\b(primaria)/.test(t)) return 'col_primaria';
+  if (/\b(secundaria)/.test(t)) return 'col_secundaria';
+  if (/\b(bachillerato|preparatoria|\bprepa\b)/.test(t)) return 'col_bachillerato';
+  if (/\b(profesional tecnico|conalep|cecyt)/.test(t)) return 'col_proftecnico';
+  if (/\b(colegiatura|inscripcion escolar|colegio|instituto educ)/.test(t)) return 'col_primaria';
+  if (/\b(donativo|donacion|cruz roja|teleton|fundacion)/.test(t)) return 'donativo';
+  if (/\b(transporte escolar)/.test(t)) return 'transporte_escolar';
+  if (/\b(afore|\bppr\b|plan personal de retiro)/.test(t)) return 'retiro';
+  return null;
+}
+const _satAnio = () => S._satAnio || String(new Date().getFullYear());
+const _satEfectivo = m => fpCanon(m.medio_pago) === 'efectivo' || _satNorm(m.medio_pago) === 'efectivo';
+const _satFechaCorta = iso => { const d = new Date(String(iso).slice(0, 10) + 'T12:00:00'); return d.getDate() + ' ' + _MES_L[d.getMonth()].slice(0, 3); };
+
+async function rSatDeducibles() {
+  const root = $('sat-root'); if (!root) return;
+  if (!S._satAnio) S._satAnio = String(new Date().getFullYear());
+  const anio = _satAnio();
+  // Facturas del correo (solo admin con correo conectado): se cargan una vez por año
+  S._satFact = S._satFact || {};
+  if (_cmOn() && S._satFact[anio] === undefined) {
+    S._satFact[anio] = null;   // marca "cargando" para no pedirlo dos veces
+    api('GET', `/api/sat/facturas?phone=${encodeURIComponent(S.phone)}&anio=${anio}`).then(r => { S._satFact[anio] = r.data || []; if (S.tab !== undefined && $('sat-root')) rSatDeducibles(); }).catch(() => { S._satFact[anio] = []; });
+  }
+  const movsAnio = (S.data.movs || []).filter(m => m.tipo === 'GASTO' && !m.deleted_at && String(m.fecha || '').slice(0, 4) === anio);
+  const conf = movsAnio.filter(m => m.deducible);
+  const sug = movsAnio.filter(m => !m.deducible).map(m => ({ m, tipo: _satDetecta(m) })).filter(x => x.tipo);
+  const ingAnio = (S.data.movs || []).filter(m => m.tipo === 'INGRESO' && !m.deleted_at && String(m.fecha || '').slice(0, 4) === anio).reduce((a, m) => a + (Number(m.monto) || 0), 0);
+  // Años con datos
+  const anios = [...new Set((S.data.movs || []).map(m => String(m.fecha || '').slice(0, 4)).filter(a => /^\d{4}$/.test(a)))];
+  const actual = String(new Date().getFullYear());
+  if (!anios.includes(actual)) anios.push(actual);
+  anios.sort().reverse();
+
+  // Agrupar confirmados por categoría
+  const porCat = {};
+  conf.forEach(m => { const t = m.deducible_tipo || 'medico'; (porCat[t] = porCat[t] || []).push(m); });
+  const totalDed = conf.reduce((a, m) => a + (Number(m.monto) || 0), 0);
+  const topeIng = ingAnio > 0 ? ingAnio * 0.15 : 0;
+  const tope = topeIng > 0 ? Math.min(topeIng, SAT_TOPE_GLOBAL) : SAT_TOPE_GLOBAL;
+  const pctTope = tope > 0 ? Math.min(100, Math.round(totalDed / tope * 100)) : 0;
+  const efe = conf.filter(m => _satEfectivo(m) && _satCat(m.deducible_tipo).efe).length;
+
+  const catHTML = Object.keys(porCat).sort((a, b) => SAT_ORDEN.indexOf(a) - SAT_ORDEN.indexOf(b)).map(t => {
+    const c = _satCat(t), items = porCat[t].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+    const sum = items.reduce((a, m) => a + (Number(m.monto) || 0), 0);
+    const pct = c.cap ? Math.min(100, Math.round(sum / c.cap * 100)) : 0, over = c.cap && sum > c.cap;
+    return `<div class="sat-cat">
+      <div class="sat-cat-hd"><span>${c.emo} ${c.lbl}</span><b class="${over ? 'red' : ''}">${fmt(sum)}${c.cap ? ` <small>/ ${fmt(c.cap)}</small>` : ''}</b></div>
+      ${c.cap ? `<div class="bpbar"><div class="bpfill" style="width:${pct}%${over ? ';background:var(--color-expense)' : ''}"></div></div>` : ''}
+      ${over ? `<div class="pr-hint warn">El SAT solo acepta hasta ${fmt(c.cap)} en esta categoría.</div>` : ''}
+      ${items.map(m => `<div class="sat-item">
+        <div class="sat-item-mid"><div class="sat-item-t">${_ndEsc(m.concepto || '—')}</div>
+          <div class="sat-item-s">${_satFechaCorta(m.fecha)} · ${_ndEsc(fpLbl(m.medio_pago) || m.medio_pago || '')}${_satEfectivo(m) && c.efe ? ' · <span class="red">en efectivo: el SAT no lo acepta</span>' : ''}</div></div>
+        <div class="sat-item-v">${fmt(Number(m.monto) || 0)}</div>
+        <div class="sat-item-acts">
+          <button class="edit-pill-btn" title="Cambiar categoría" onclick="satCatPick(${m.id})"><i class="ti ti-tag" style="font-size:12px"></i></button>
+          <button class="edit-pill-btn" style="color:var(--red)" title="Quitar de deducibles" onclick="satQuitar(${m.id})"><i class="ti ti-x" style="font-size:12px"></i></button>
+        </div></div>`).join('')}
+    </div>`;
+  }).join('');
+
+  const fact = (S._satFact[anio] || []).filter(f => !conf.length || true);   // informativo
+  root.innerHTML = `<div class="sat-wrap">
+    <div class="ico-bar ico-bar-c" style="gap:6px">
+      <select class="inp sat-anio" onchange="satAnioSet(this.value)" aria-label="Año">${anios.map(a => `<option value="${a}"${a === anio ? ' selected' : ''}>${a}</option>`).join('')}</select>
+      ${conf.length ? `<button class="ico-btn" onclick="satExcel()" title="Descargar Excel" aria-label="Descargar Excel"><i class="ti ti-download"></i></button>` : ''}
+    </div>
+    <div class="pr-cover pr-cover-sm">
+      <div class="pr-cover-main"><span>Deducible ${anio}</span><b>${fmt(totalDed)}</b></div>
+      <div class="bpbar" style="margin:8px 0 4px"><div class="bpfill" style="width:${pctTope}%"></div></div>
+      <div class="pr-cover-foot" style="border:none;padding-top:0">Tope anual: ${fmt(tope)} — lo menor entre el 15% de tus ingresos${topeIng > 0 ? ` (${fmt(topeIng)})` : ''} y 5 UMA (${fmt(SAT_TOPE_GLOBAL)}).</div>
+    </div>
+    ${efe ? `<div class="pr-hint warn" style="margin-bottom:10px">⚠️ ${efe} gasto${efe !== 1 ? 's' : ''} que marcaste está en efectivo. Médicos, colegiaturas y funerarios deben pagarse con tarjeta, transferencia o cheque para ser deducibles.</div>` : ''}
+
+    ${sug.length ? `<div class="sec-hdr" style="margin:6px 0 10px"><div class="sec-hdr-row"><h2><i class="ti ti-sparkles"></i> Por confirmar</h2></div></div>
+      <div class="pr-hint" style="margin-bottom:8px">Detecté estos gastos que podrían ser deducibles. Confírmalos solo si tienes su factura (CFDI).</div>
+      ${sug.map(({ m, tipo }) => { const c = _satCat(tipo); return `<div class="sat-item sat-sug">
+        <div class="sat-item-mid"><div class="sat-item-t">${_ndEsc(m.concepto || '—')}</div>
+          <div class="sat-item-s">${_satFechaCorta(m.fecha)} · ${c.emo} ${c.lbl}${_satEfectivo(m) && c.efe ? ' · <span class="red">en efectivo</span>' : ''}</div></div>
+        <div class="sat-item-v">${fmt(Number(m.monto) || 0)}</div>
+        <button class="btn btn-accent btn-sm" onclick="satMarcar(${m.id},'${tipo}')"><i class="ti ti-check"></i> Deducible</button>
+        <button class="edit-pill-btn" title="Otra categoría" onclick="satCatPick(${m.id})"><i class="ti ti-tag" style="font-size:12px"></i></button>
+      </div>`; }).join('')}` : ''}
+
+    ${conf.length ? `<div class="sec-hdr" style="margin:16px 0 10px"><div class="sec-hdr-row"><h2><i class="ti ti-receipt-tax"></i> Confirmados</h2></div></div>${catHTML}` : ''}
+
+    ${(S._satFact[anio] || []).length ? `<div class="sec-hdr" style="margin:16px 0 10px"><div class="sec-hdr-row"><h2><i class="ti ti-file-invoice"></i> Facturas en tu correo</h2></div></div>
+      <div class="pr-hint" style="margin-bottom:8px">Comprobantes deducibles que llegaron a tu Gmail. Consérvalos para tu declaración.</div>
+      ${(S._satFact[anio]).slice(0, 40).map(f => { const c = _satCat(f.deducible_tipo); return `<div class="sat-item">
+        <div class="sat-item-mid"><div class="sat-item-t">${c.emo} ${_ndEsc(f.comercio || 'Comprobante')}</div>
+          <div class="sat-item-s">${_satFechaCorta(f.fecha)} · ${_ndEsc(String(f.asunto || '').slice(0, 60))}</div></div>
+        ${f.monto ? `<div class="sat-item-v">${fmt(Number(f.monto) || 0)}</div>` : ''}</div>`; }).join('')}` : ''}
+
+    ${!sug.length && !conf.length ? `<div class="pr-empty"><div>📑</div><b>Sin deducibles en ${anio}</b><p>Cuando registres un gasto médico, de colegiatura o funerario, aquí te lo propongo para tu declaración anual.</p></div>` : ''}
+
+    <div class="sat-nota">Esto te ayuda a llevar la cuenta; la declaración se presenta en el portal del SAT. Requisitos: factura (CFDI) a tu RFC y pago con medios electrónicos (no efectivo) para médicos, colegiaturas y funerarios. Las colegiaturas de universidad y posgrado no son deducibles. Topes 2026.</div>
+  </div>`;
+}
+function satAnioSet(a) { S._satAnio = a; rSatDeducibles(); }
+function _satMovLocal(id, campos) { const m = (S.data.movs || []).find(x => String(x.id) === String(id)); if (m) Object.assign(m, campos); return m; }
+async function satMarcar(id, tipo) {
+  try {
+    await api('PATCH', `/api/movimientos/${id}`, { user_phone: S.phone, deducible: true, deducible_tipo: tipo });
+    _satMovLocal(id, { deducible: true, deducible_tipo: tipo });
+    window.iosHaptic && iosHaptic('success'); rSatDeducibles();
+  } catch (e) { toast('Error: ' + e.message, 'error'); }
+}
+async function satQuitar(id) {
+  try {
+    await api('PATCH', `/api/movimientos/${id}`, { user_phone: S.phone, deducible: false, deducible_tipo: null });
+    _satMovLocal(id, { deducible: false, deducible_tipo: null }); rSatDeducibles();
+  } catch (e) { toast('Error: ' + e.message, 'error'); }
+}
+function satCatPick(id) {
+  const m = (S.data.movs || []).find(x => String(x.id) === String(id)); if (!m) return;
+  const grupos = [['med', '🩺 Salud'], ['col', '🎒 Educación'], ['otros', '📑 Otros']];
+  const chips = grupos.map(([g, lbl]) => `<div class="nd-wiz-lbl">${lbl}</div><div class="q-desp-chips nd-wiz-center">${SAT_ORDEN.filter(t => _satCat(t).g === g).map(t => { const c = _satCat(t); return `<button class="q-desp-chip${m.deducible_tipo === t ? ' on' : ''}" onclick="satCatSet(${id},'${t}')">${c.emo} ${c.lbl.replace(/^(Colegiatura · |Honorarios )/, '')}</button>`; }).join('')}</div>`).join('');
+  abrirPop(`📑 Categoría SAT`, `<div class="pr-pop"><div class="nd-wiz-q">¿Qué tipo de deducible es?</div>${chips}</div>`);
+}
+async function satCatSet(id, tipo) {
+  cerrarPop();
+  try {
+    await api('PATCH', `/api/movimientos/${id}`, { user_phone: S.phone, deducible: true, deducible_tipo: tipo });
+    _satMovLocal(id, { deducible: true, deducible_tipo: tipo }); rSatDeducibles();
+  } catch (e) { toast('Error: ' + e.message, 'error'); }
+}
+function satExcel() {
+  const anio = _satAnio();
+  const rows = (S.data.movs || []).filter(m => m.tipo === 'GASTO' && !m.deleted_at && m.deducible && String(m.fecha || '').slice(0, 4) === anio)
+    .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+  exportRowsToExcel(rows, [
+    { label: 'Fecha', get: m => fd(m.fecha) || '' }, { label: 'Concepto', get: m => m.concepto || '' },
+    { label: 'Categoría SAT', get: m => _satCat(m.deducible_tipo).lbl }, { label: 'Monto', get: m => Number(m.monto) || 0, num: true },
+    { label: 'Medio de pago', get: m => fpLbl(m.medio_pago) || m.medio_pago || '' },
+    { label: 'Requiere factura y pago electrónico', get: m => _satCat(m.deducible_tipo).efe ? (_satEfectivo(m) ? 'OJO: en efectivo' : 'Sí') : 'Sí' },
+  ], `deducibles_sat_${anio}`);
 }
 
 // ── NOTAS POR PESTAÑA (editor de texto enriquecido tipo Notas de iPhone) ──────
@@ -7449,6 +7710,7 @@ function _dashEmoji(key) {
     case 'notas':    _hojaNotas(); break;
     case 'wishlist': wlAbrir(); break;
     case 'compras':  cmAbrir(); break;
+    case 'deducibles': abrirHoja('Deducibles SAT', '<div id="sat-root">Cargando…</div>', () => rSatDeducibles(), { size: 'md' }); break;
   }
 }
 
@@ -8120,7 +8382,7 @@ function rDash() {
     ['💗','nidito','Nidito'],                 ['📅','calendario','Calendario'],
     ['📈','analisis','Análisis'],             ['🛒','despensa','Despensa'],
     ['✨','consejos','Consejos IA'],          ['📝','notas','Notas'],
-    ['🎁','wishlist','Wishlist'],
+    ['🎁','wishlist','Wishlist'],             ['📑','deducibles','Deducibles SAT'],
   ];
 
   dash.innerHTML = `
