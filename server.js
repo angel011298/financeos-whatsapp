@@ -16,6 +16,33 @@ app.use(express.urlencoded({ extended: false }));
 // (la cuenta principal se quedó en el 6-ago del 27-nov al 4-dic).
 const _JSON_GRANDE = new Set(['/api/correo/ingest', '/api/chat-web', '/api/correo/indice', '/api/cal/sync', '/api/cal/hechos']);
 app.use((req, res, next) => express.json({ limit: _JSON_GRANDE.has(req.path) ? '12mb' : '100kb' })(req, res, next));
+
+// ── BLOQUEO DE ACCESO ────────────────────────────────────────────────────────
+// Suspende el acceso de una cuenta NO admin (p. ej. Alicia) sin borrar nada: external_refs.acceso_bloqueado = true.
+// Es reversible (poner el flag en false). Nunca aplica a ADMIN_A (Ángel) ni al modo fantasma (Ángel viéndola, solo lectura).
+let _bloqueoCache = { t: 0, set: new Set() };
+async function _bloqueos() {
+  if (Date.now() - _bloqueoCache.t < 30000) return _bloqueoCache.set;
+  _bloqueoCache.t = Date.now();
+  try {
+    const { data } = await sb.from('usuarios').select('telefono, external_refs, role').neq('role', 'ADMIN_A');
+    _bloqueoCache.set = new Set((data || []).filter(u => (u.external_refs || {}).acceso_bloqueado === true).map(u => u.telefono));
+  } catch (e) { console.error('[bloqueo] cargar:', e.message); }
+  return _bloqueoCache.set;
+}
+function _invalidarBloqueos() { _bloqueoCache.t = 0; }
+const _telNorm = p => { p = decodeURIComponent(String(p || '')); return /^whatsapp:/.test(p) ? p : 'whatsapp:+' + p.replace(/\D/g, ''); };
+app.use(async (req, res, next) => {
+  try {
+    if (!/^\/api\//.test(req.path) || _esGhost(req)) return next();
+    const set = await _bloqueos();
+    if (!set.size) return next();
+    let p = (req.body && (req.body.user_phone || req.body.phone)) || req.query.phone;
+    if (!p) { const m = req.path.match(/^\/api\/(?:dashboard|whoami)\/(.+)$/); if (m) p = m[1]; }   // teléfono en la ruta
+    if (p && set.has(_telNorm(p))) return res.status(403).json({ success: false, error: 'Acceso suspendido. Contacta a Ángel.', bloqueado: true });
+    return next();
+  } catch (e) { return next(); }
+});
 // Versión de los datos: cualquier escritura (de cualquiera de los dos, del webhook o de un cron) la sube y así el Inicio
 // en caché deja de valer. El Inicio se sondea cada 2 s; sin esto cada sondeo recalculaba todo (1.5–3 s de servidor).
 let _dashVer = 0;
@@ -3280,10 +3307,29 @@ app.get('/api/resolve-share/:token', async (req, res) => {
   try {
     const phone = verifyShareToken(req.params.token);
     if (!phone) return res.status(400).json({ success: false, error: 'Enlace inválido o expirado' });
+    if (!_esGhost(req) && (await _bloqueos()).has(phone)) return res.status(403).json({ success: false, error: 'Acceso suspendido. Contacta a Ángel.', bloqueado: true });
     const { data } = await sb.from('usuarios').select('telefono, nombre, role').eq('telefono', phone).single();
     if (!data) return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
     if (data.role === 'ADMIN_A') return res.status(403).json({ success: false, error: 'No permitido' });
     res.json({ success: true, phone: data.telefono, identity: 'B', nombre: data.nombre || 'Alicia' });
+  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+// Suspender o reactivar el acceso de la pareja (Alicia). Solo ADMIN_A (Ángel). Reversible: bloquear:false.
+// Aplica a TODAS las variantes del número de la pareja (misma persona con filas duplicadas).
+app.post('/api/acceso', async (req, res) => {
+  try {
+    const { phone, bloquear } = req.body || {};
+    const { data: caller } = await sb.from('usuarios').select('role').eq('telefono', phone).maybeSingle();
+    if (!caller || caller.role !== 'ADMIN_A') return res.status(403).json({ success: false, error: 'Solo el administrador puede hacer esto' });
+    const target = (await parejaPrincipal()).b;
+    if (!target) return res.status(404).json({ success: false, error: 'No hay pareja registrada' });
+    const dig = target.telefono.replace(/\D/g, '').slice(-10);
+    const { data: users } = await sb.from('usuarios').select('telefono, nombre, external_refs').neq('role', 'ADMIN_A');
+    const mismos = (users || []).filter(u => u.telefono.replace(/\D/g, '').slice(-10) === dig || /alicia/i.test(u.nombre || ''));
+    for (const u of mismos) await sb.from('usuarios').update({ external_refs: { ...(u.external_refs || {}), acceso_bloqueado: bloquear === true } }).eq('telefono', u.telefono);
+    _invalidarBloqueos();
+    res.json({ success: true, bloqueado: bloquear === true, cuentas: mismos.length, nombre: target.nombre || 'Alicia' });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
