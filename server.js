@@ -3333,6 +3333,29 @@ app.post('/api/acceso', async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+// ── WIDGET (solo lectura) — saldo disponible para un widget de Scriptable en el iPhone ──
+// Devuelve efectivo + Pluxee (vales) + débito de la cuenta de Ángel, con las MISMAS cifras que «Mis cuentas»
+// (reutiliza cuentasDefDe + external_refs.cuentas). El ahorro/inversión y las tarjetas de crédito NO cuentan.
+// Protegido con Bearer WIDGET_TOKEN (comparación en tiempo constante). No escribe nada.
+app.get('/api/widget/saldos', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const tok = process.env.WIDGET_TOKEN;
+  if (!tok) return res.status(503).json({ error: 'widget no configurado' });   // falta WIDGET_TOKEN en el servidor
+  const m = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  const dado = Buffer.from(m ? m[1] : '', 'utf8'), real = Buffer.from(tok, 'utf8');
+  if (dado.length !== real.length || !crypto.timingSafeEqual(dado, real)) return res.status(401).json({ error: 'no autorizado' });
+  try {
+    const admin = (await parejaPrincipal()).a;
+    if (!admin) return res.status(404).json({ error: 'sin cuenta' });
+    const { data: u } = await sb.from('usuarios').select('external_refs, role').eq('telefono', admin.telefono).maybeSingle();
+    const refs = u?.external_refs || {}, defs = cuentasDefDe(refs, u?.role), c = refs.cuentas || {};
+    const suma = tipo => Math.round(defs.filter(d => d.tipo === tipo).reduce((s, d) => s + (Number(c[d.key]) || 0), 0) * 100) / 100;
+    const efectivo = suma('efectivo'), pluxee = suma('vales'), debito = suma('debito');
+    const total = Math.round((efectivo + pluxee + debito) * 100) / 100;
+    res.json({ efectivo, pluxee, debito, total, moneda: 'MXN', actualizado: new Date().toISOString() });
+  } catch (e) { res.status(500).json({ error: 'error' }); }
+});
+
 // ── WHOAMI — detecta rol y preferencias del usuario por teléfono ──────────
 app.get('/api/whoami/:phone', async (req, res) => {
   try {
